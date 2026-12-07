@@ -1,0 +1,54 @@
+# Qwen4 Fieldfare
+
+Fork de QwenFieldfare para correr Qwen4-35B-A3B (texto, MLX 4 bits) con Swift y Metal. Plan,
+fases y diferencias con Qwen 3.6 en `plan.md`. Lo propio del motor de origen está en `AGENTS.md`.
+
+## Excepción declarada al estándar (pedido del usuario, 2026-12-07)
+
+El código sigue el estilo de QwenFieldfare para no reescribir el fork: nombres en inglés,
+los targets que ya tiene (`QwenFieldfareCore`, `QwenFieldfarePresentation`, la app, `Bench` y
+`Pack`), pruebas con swift-testing en `Tests/` y los errores como `enum` con `LocalizedError`.
+No se reorganiza en las capas de `estandar-clean` ni se traducen nombres.
+
+Sigue rigiendo:
+
+- Sin comentarios en el código nuevo (regla global del usuario). El código heredado del fork
+  conserva los suyos.
+- Lo más nuevo, nada legado ni deprecado (regla del usuario, confirmada el 2026-12-07 para este
+  proyecto). El código nuevo usa Metal 4 (`MTL4CommandQueue`, `MTL4CommandBuffer`, tablas de
+  argumentos y conjuntos de residencia), Swift 6 con concurrencia estricta, `@Observable` y
+  swift-testing. Lo heredado que no cumple se migra en F3: la API clásica de Metal con
+  `waitUntilCompleted` en cada capa, 19 `@unchecked Sendable` y 4 `nonisolated(unsafe)`.
+- Accesibilidad con VoiceOver en toda vista que se toque.
+- Las pruebas corren con `Scripts/test.sh`; nada se cierra con pruebas en rojo.
+- Limpieza al terminar de compilar: `swift package clean`, borrar `.build/` y detener los
+  `swift-build` colgados.
+
+## Remotos y ramas
+
+- `upstream`: github.com/tanishqpatil/qwen-fieldfare. No se empuja ahí.
+- Rama de trabajo: `qwen4`.
+
+## Modelo
+
+- Pesos: `mlx-community/Qwen4-35B-A3B-4bit-text` en `~/models/Qwen4-35B-A3B-4bit-text` (31,3 GB).
+  Nunca se suben ni se copian al repositorio.
+- Un solo proceso que cargue el modelo a la vez.
+
+## Estado
+
+- 2026-12-07: F0 hecha, sin commitear. Fork creado y plan escrito. En `Sources/QwenFieldfareCore/Qwen4/`:
+  configuración validada contra lo soportado, hash de n-gramas (coincide con la referencia de
+  Python en tamaños, multiplicadores y filas, incluso pasando un EOS) y mapa de tensores (coincide
+  exacto con los 2.271 del índice publicado). 14 pruebas nuevas; la batería completa pasa (46 y 17).
+  Descarga de pesos en curso a `~/models/Qwen4-35B-A3B-4bit-text`, revisión
+  `a273992c21ffb7ce7fdfd67c360a6497d5bb364f`.
+- 2026-12-07: F1 empezada directo en Metal 4. `Qwen4/Metal/Qwen4MetalContext.swift` (cola
+  `MTL4CommandQueue`, `MTL4Compiler` que compila `Metal/Qwen4/*.metal` en tiempo de ejecución,
+  conjunto de residencia, tablas de argumentos) y `Qwen4HyperConnectionKernels.swift` (tres
+  núcleos fusionados, parámetros en un buffer constante, barreras explícitas entre despachos).
+  2 pruebas comparan la GPU con una referencia en CPU con forma real (2.048 × 4, rango 256);
+  la batería completa pasa (48 pruebas). Sin `@unchecked Sendable`: los tipos con buffers no son
+  `Sendable` y los va a poseer el actor del runner.
+- Próximo: router BF16 con top-8, compuerta del experto compartido, compuerta `sigmoid` de
+  DeltaNet, PLE, mezclador final, carga de tensores de Qwen 4 y el runner asíncrono.
