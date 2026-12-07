@@ -6,7 +6,7 @@ public struct Qwen4RunnerOptions: Sendable {
     public var maxPositions: Int
     public var expertCacheSlots: Int
 
-    public init(maxPositions: Int = 2048, expertCacheSlots: Int = 1024) {
+    public init(maxPositions: Int = 2048, expertCacheSlots: Int = 2048) {
         self.maxPositions = maxPositions
         self.expertCacheSlots = expertCacheSlots
     }
@@ -17,6 +17,8 @@ public struct Qwen4RunnerStatistics: Sendable {
     public var seconds: Double = 0
     public var expertHits = 0
     public var expertMisses = 0
+    public var expertSeconds: Double = 0
+    public var gpuWaitSeconds: Double = 0
 }
 
 public final class Qwen4Runner {
@@ -70,6 +72,8 @@ public final class Qwen4Runner {
     let event: any MTLSharedEvent
     var position = 0
     public private(set) var statistics = Qwen4RunnerStatistics()
+    public var onLayer: ((Int, UnsafeBufferPointer<Float>) -> Void)?
+    public var onLogits: ((UnsafeBufferPointer<Float>) -> Void)?
 
     public init(modelDirectory: URL, options: Qwen4RunnerOptions = Qwen4RunnerOptions()) throws {
         let configuration = try Qwen4ModelConfiguration.load(modelDirectory: modelDirectory.path).text
@@ -220,9 +224,15 @@ public final class Qwen4Runner {
                 }
                 encodeLayerUntilRouter(encoder: encoder, index: index)
             }
-            let chosen = routerBuffers.indices.buffer.contents().bindMemory(to: UInt32.self, capacity: configuration.numExpertsPerTok)
-            let selection = (0..<configuration.numExpertsPerTok).map { Int(chosen[$0]) }
-            for (slot, addresses) in try experts.acquire(layer: index, experts: selection).enumerated() {
+            if let onLayer {
+                let count = configuration.hyperHiddenSize
+                onLayer(index, UnsafeBufferPointer(start: hyperBuffers.hyper.buffer.contents().bindMemory(to: Float.self, capacity: count), count: count))
+            }
+            let selection = readIndices(routerBuffers)
+            let ioStarted = Date()
+            let acquired = try experts.acquire(layer: index, experts: selection)
+            statistics.expertSeconds += Date().timeIntervalSince(ioStarted)
+            for (slot, addresses) in acquired.enumerated() {
                 expertTable.setRouted(slot, addresses)
             }
             expertTable.setShared(layers[index].sharedExpert, gate: layers[index].sharedGate)
@@ -237,6 +247,9 @@ public final class Qwen4Runner {
             mixerHyper.encodeMix(encoder: encoder, weights: finalHyper, buffers: hyperBuffers, writesInject: false)
             Qwen4HyperConnectionKernels.dispatchBarrier(encoder)
             lmHeadKernel.encode(encoder: encoder, matrix: lmHead, input: hyperBuffers.mixed, output: Qwen4BufferSlice(logits))
+        }
+        if let onLogits {
+            onLogits(UnsafeBufferPointer(start: logits.contents().bindMemory(to: Float.self, capacity: lmHead.rows), count: lmHead.rows))
         }
         position += 1
         statistics.tokens += 1
@@ -285,6 +298,12 @@ public final class Qwen4Runner {
         router.encode(encoder: encoder, gate: layer.routerGate, buffers: routerBuffers)
     }
 
+    func readIndices(_ buffers: Qwen4RouterBuffers) -> [Int] {
+        let count = configuration.numExpertsPerTok
+        let values = buffers.indices.buffer.contents().bindMemory(to: UInt32.self, capacity: count)
+        return (0..<count).map { Int(values[$0]) }
+    }
+
     func encodeExperts(encoder: any MTL4ComputeCommandEncoder, layer: Int) {
         moe.encode(encoder: encoder, experts: expertTable, buffers: moeBuffers)
     }
@@ -304,9 +323,11 @@ public final class Qwen4Runner {
         context.queue.commit([commandBuffer])
         let target = event.signaledValue + 1
         context.queue.signalEvent(event, value: target)
+        let waitStarted = Date()
         guard event.wait(untilSignaledValue: target, timeoutMS: 30_000) else {
             throw Qwen4MetalError.timedOut("a decode step")
         }
+        statistics.gpuWaitSeconds += Date().timeIntervalSince(waitStarted)
     }
 
     func writeEmbedding(token: Int) {

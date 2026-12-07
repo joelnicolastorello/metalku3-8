@@ -38,23 +38,31 @@ public final class Qwen4ExpertCache {
                 statistics.hits += 1
             }
         }
-        var misses: [(position: Int, slot: Int, expert: Int)] = []
+        var misses: [(slot: Int, expert: Int)] = []
         for (position, expert) in experts.enumerated() where slots[position] < 0 {
-            let victim = lastUse.indices.min { lastUse[$0] < lastUse[$1] }!
-            if keyOfSlot[victim] >= 0 {
-                slotOfKey[keyOfSlot[victim]] = nil
-            }
-            keyOfSlot[victim] = layer * expertsPerLayer + expert
-            slotOfKey[layer * expertsPerLayer + expert] = victim
-            lastUse[victim] = clock
-            slots[position] = victim
-            misses.append((position, victim, expert))
+            let slot = claim(key: layer * expertsPerLayer + expert, protecting: slots)
+            slots[position] = slot
+            misses.append((slot, expert))
             statistics.misses += 1
         }
         if !misses.isEmpty {
-            try fill(layer: layer, misses: misses.map { ($0.slot, $0.expert) })
+            try fill(layer: layer, misses: misses)
         }
         return slots.map { Qwen4ExpertAddresses(slotAddress: arena.gpuAddress + UInt64($0 * Qwen4ExpertAddresses.slotByteLength)) }
+    }
+
+    func claim(key: Int, protecting protected: [Int]) -> Int {
+        var victim = -1
+        for slot in lastUse.indices where !protected.contains(slot) && (victim < 0 || lastUse[slot] < lastUse[victim]) {
+            victim = slot
+        }
+        if keyOfSlot[victim] >= 0 {
+            slotOfKey[keyOfSlot[victim]] = nil
+        }
+        keyOfSlot[victim] = key
+        slotOfKey[key] = victim
+        lastUse[victim] = clock
+        return victim
     }
 
     func fill(layer: Int, misses: [(slot: Int, expert: Int)]) throws {

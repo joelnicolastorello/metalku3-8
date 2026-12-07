@@ -120,7 +120,7 @@ public final class Qwen4HyperConnectionKernels {
         let words: [(Int, [UInt32])] = [
             (injectOffset, [hidden, streams, 1, eps]),
             (normOffset, [hidden, streams, 0, eps]),
-            (downGemvOffset, [UInt32(downRows), hidden * streams]),
+            (downGemvOffset, [UInt32(downRows), hidden * streams, UInt32(Qwen4GemvKernel.split(Qwen4GemvShape(rows: downRows, columns: shape.hidden * shape.streams))), 0]),
             (upMixInjectOffset, [hidden, streams, lowrank, 1]),
             (upMixFinalOffset, [hidden, streams, lowrank, 0]),
         ]
@@ -159,7 +159,7 @@ public final class Qwen4HyperConnectionKernels {
         table.setAddress(buffers.down.address, index: 4)
         table.setAddress(constants.gpuAddress + UInt64(Self.downGemvOffset), index: 5)
         encoder.setArgumentTable(table)
-        let downGroups = (weights.down.rows + Self.rowsPerThreadgroup - 1) / Self.rowsPerThreadgroup
+        let downGroups = Qwen4GemvKernel.threadgroups(Qwen4GemvShape(rows: weights.down.rows, columns: weights.down.columns))
         encoder.dispatchThreadgroups(
             threadgroupsPerGrid: MTLSize(width: downGroups, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: Self.threadsPerThreadgroup, height: 1, depth: 1))

@@ -14,7 +14,8 @@ public struct Qwen4GemvShape: Hashable, Sendable {
 public final class Qwen4GemvKernel {
     static let threadsPerThreadgroup = 256
     static let rowsPerThreadgroup = 8
-    static let shapeBytes = 8
+    static let rowsPerSimdgroup = 4
+    static let shapeBytes = 16
 
     let pipeline: any MTLComputePipelineState
     let constants: any MTLBuffer
@@ -27,8 +28,8 @@ public final class Qwen4GemvKernel {
         let constants = try context.makeResidentBuffer(length: ordered.count * Self.shapeBytes, label: "qwen4.gemv.shapes")
         var offsets: [Qwen4GemvShape: Int] = [:]
         for (index, shape) in ordered.enumerated() {
-            precondition(shape.columns % 256 == 0, "q4 GEMV needs a multiple of 256 columns")
-            let words = [UInt32(shape.rows), UInt32(shape.columns)]
+            precondition(shape.columns % 1024 == 0, "the wide q4 GEMV reads 1024 columns per simdgroup step")
+            let words = [UInt32(shape.rows), UInt32(shape.columns), UInt32(Self.split(shape)), 0]
             words.withUnsafeBytes {
                 constants.contents().advanced(by: index * Self.shapeBytes).copyMemory(from: $0.baseAddress!, byteCount: $0.count)
             }
@@ -37,6 +38,16 @@ public final class Qwen4GemvKernel {
         self.constants = constants
         self.offsets = offsets
         table = try context.makeArgumentTable(bindings: 6)
+    }
+
+    static func split(_ shape: Qwen4GemvShape) -> Int {
+        let wanted = shape.rows < 1024 ? 8 : (shape.rows < 4096 ? 2 : 1)
+        return min(wanted, shape.columns / 1024)
+    }
+
+    static func threadgroups(_ shape: Qwen4GemvShape) -> Int {
+        let rowsPerGroup = rowsPerThreadgroup / split(shape) * rowsPerSimdgroup
+        return (shape.rows + rowsPerGroup - 1) / rowsPerGroup
     }
 
     public func encode(
@@ -56,7 +67,7 @@ public final class Qwen4GemvKernel {
         encoder.setArgumentTable(table)
         encoder.dispatchThreadgroups(
             threadgroupsPerGrid: MTLSize(
-                width: (matrix.rows + Self.rowsPerThreadgroup - 1) / Self.rowsPerThreadgroup, height: 1, depth: 1),
+                width: Self.threadgroups(Qwen4GemvShape(rows: matrix.rows, columns: matrix.columns)), height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: Self.threadsPerThreadgroup, height: 1, depth: 1))
     }
 }

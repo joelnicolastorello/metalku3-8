@@ -98,6 +98,7 @@ public struct Qwen4DeltaNetScratch {
 }
 
 public final class Qwen4DeltaNetKernels {
+    static let stepThreads = 512
     let shape: Qwen4DeltaNetShape
     let gemv: Qwen4GemvKernel
     let convPipeline: any MTLComputePipelineState
@@ -157,7 +158,7 @@ public final class Qwen4DeltaNetKernels {
         encoder.setArgumentTable(table)
         encoder.dispatchThreadgroups(
             threadgroupsPerGrid: MTLSize(width: shape.valueHeads, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: shape.headDim, height: 1, depth: 1))
+            threadsPerThreadgroup: MTLSize(width: Self.stepThreads, height: 1, depth: 1))
         Qwen4HyperConnectionKernels.dispatchBarrier(encoder)
 
         gemv.encode(encoder: encoder, matrix: weights.out, input: Qwen4BufferSlice(scratch.core), output: output)

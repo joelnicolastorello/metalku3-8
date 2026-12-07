@@ -11,6 +11,8 @@ struct Qwen4InjectNormParams {
 struct Qwen4GemvParams {
     uint rows;
     uint cols;
+    uint split;
+    uint padding;
 };
 
 struct Qwen4UpMixParams {
@@ -97,6 +99,16 @@ kernel void qwen4_inject_norm(
     }
 }
 
+constant uint qwen4_gemv_rows_per_simd = 4;
+
+inline float4 qwen4_nibbles_low(uint bits) {
+    return float4(float(bits & 0xFu), float((bits >> 4) & 0xFu), float((bits >> 8) & 0xFu), float((bits >> 12) & 0xFu));
+}
+
+inline float4 qwen4_nibbles_high(uint bits) {
+    return float4(float((bits >> 16) & 0xFu), float((bits >> 20) & 0xFu), float((bits >> 24) & 0xFu), float(bits >> 28));
+}
+
 kernel void qwen4_q4_gemv(
     device const uchar* weight              [[buffer(0)]],
     device const bfloat* scales             [[buffer(1)]],
@@ -108,26 +120,65 @@ kernel void qwen4_q4_gemv(
     uint simd_index                         [[simdgroup_index_in_threadgroup]],
     uint lane                               [[thread_index_in_simdgroup]]
 ) {
-    const uint row = threadgroup_index * qwen4_rows_per_threadgroup + simd_index;
-    if (row >= p.rows) {
+    threadgroup float partial[qwen4_rows_per_threadgroup][qwen4_gemv_rows_per_simd];
+    const uint blocks = qwen4_rows_per_threadgroup / p.split;
+    const uint block = simd_index / p.split;
+    const uint part = simd_index % p.split;
+    const uint first_row = (threadgroup_index * blocks + block) * qwen4_gemv_rows_per_simd;
+    const uint span = p.cols / p.split;
+    const uint groups = p.cols / 64u;
+    const uint row_bytes = p.cols / 2u;
+    uint rows[qwen4_gemv_rows_per_simd];
+    for (uint r = 0; r < qwen4_gemv_rows_per_simd; ++r) {
+        rows[r] = min(first_row + r, p.rows - 1u);
+    }
+    float acc[qwen4_gemv_rows_per_simd] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const uint end = (part + 1u) * span;
+    for (uint column = part * span + lane * 32u; column < end; column += 1024u) {
+        device const float4* x4 = reinterpret_cast<device const float4*>(input + column);
+        float4 x[8];
+        float4 total = float4(0.0f);
+        for (uint k = 0; k < 8u; ++k) {
+            x[k] = x4[k];
+            total += x[k];
+        }
+        const float sum = total.x + total.y + total.z + total.w;
+        const uint group = column / 64u;
+        for (uint r = 0; r < qwen4_gemv_rows_per_simd; ++r) {
+            const uint row = rows[r];
+            const uint4 packed = *reinterpret_cast<device const uint4*>(weight + row * row_bytes + column / 2u);
+            float products = 0.0f;
+            for (uint word = 0; word < 4u; ++word) {
+                products += dot(qwen4_nibbles_low(packed[word]), x[word * 2u]) + dot(qwen4_nibbles_high(packed[word]), x[word * 2u + 1u]);
+            }
+            acc[r] += fma(float(scales[row * groups + group]), products, float(biases[row * groups + group]) * sum);
+        }
+    }
+    for (uint r = 0; r < qwen4_gemv_rows_per_simd; ++r) {
+        acc[r] = simd_sum(acc[r]);
+    }
+    if (p.split == 1u) {
+        if (lane == 0) {
+            for (uint r = 0; r < qwen4_gemv_rows_per_simd; ++r) {
+                if (first_row + r < p.rows) {
+                    output[first_row + r] = acc[r];
+                }
+            }
+        }
         return;
     }
-    const uint groups = p.cols / 64u;
-    device const uchar* weight_row = weight + row * (p.cols / 2u);
-    device const bfloat* scale_row = scales + row * groups;
-    device const bfloat* bias_row = biases + row * groups;
-    float acc = 0.0f;
-    for (uint block = 0; block < groups / 4u; ++block) {
-        float x[8];
-        const uint element = (block * 128u + lane * 4u) * 2u;
-        for (uint k = 0; k < 8u; ++k) {
-            x[k] = input[element + k];
-        }
-        acc += qwen4_q4_row_dot(weight_row, scale_row, bias_row, x, block, lane);
-    }
-    acc = simd_sum(acc);
     if (lane == 0) {
-        output[row] = acc;
+        for (uint r = 0; r < qwen4_gemv_rows_per_simd; ++r) {
+            partial[simd_index][r] = acc[r];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (part == 0 && lane < qwen4_gemv_rows_per_simd && first_row + lane < p.rows) {
+        float value = 0.0f;
+        for (uint k = 0; k < p.split; ++k) {
+            value += partial[simd_index + k][lane];
+        }
+        output[first_row + lane] = value;
     }
 }
 

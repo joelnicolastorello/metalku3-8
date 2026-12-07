@@ -73,7 +73,18 @@ Sigue rigiendo:
   `.build/release/Qwen4Generate "pregunta" tokens`). Responde bien preguntas cortas; decodifica a
   11-18 tok/s con 2,2 GB de huella. Contexto hasta 4.096 con atención completa: pasando 2.048 es
   una aproximación porque el indexador disperso no está hecho.
-- Próximo: validar de punta a punta contra la referencia de MLX capa por capa (la tarea larga de
-  código falló 7 de 14 tests y no se sabe si es el modelo o el runner), prueba del PLE, runner
-  asíncrono con eventos, expertos empaquetados en una lectura cada uno, prefill por lotes,
-  indexador disperso, muestreo con temperatura y la app.
+- 2026-12-07: validado de punta a punta contra mlx-lm en CPU (`qwen4_referencia_cpu.py`, en el
+  scratchpad de la sesión): error por capa de 1e-6 y el mismo argmax en todos los tokens. La
+  referencia de MLX en GPU es menos precisa que el runner (5e-4 contra 4e-5 en float64), así que
+  se compara contra la CPU. Los 7 tests fallidos de la tarea larga son del modelo, no del runner.
+- 2026-12-07: optimización. GEMV de 4 bits con cargas `uint4`, 4 filas por simdgroup y reparto
+  de columnas entre simdgroups en matrices bajas; paso de DeltaNet con un simdgroup por fila del
+  estado (lectura contigua, una pasada). Los pesos densos se copian alineados al cargar (los
+  offsets de safetensors no garantizan alineación para cargas anchas). Caché de expertos por
+  defecto de 2.048 ranuras: 17,5 tok/s con 5,2 GB de huella (1.024: 14,5 tok/s y 3,3 GB) en un
+  M5 de 16 GB. Probado y descartado: precarga especulativa de expertos de la capa siguiente
+  (acierta el 55 % y la lectura en paralelo frena la GPU) y `F_NOCACHE` (la caché de archivos de
+  macOS sirve de segunda caché de expertos). La espera ida y vuelta CPU-GPU es de 23 µs; lo que
+  queda es lectura del SSD (unos 5 GB/s) y la GPU trabajando a ráfagas con el reloj bajo.
+- Próximo: expertos empaquetados en un archivo propio (una lectura de 1,77 MB por experto; ocupa
+  18 GB más de disco), prefill por lotes, indexador disperso, muestreo con temperatura y la app.

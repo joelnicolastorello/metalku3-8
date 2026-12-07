@@ -198,10 +198,20 @@ public final class Qwen4SafetensorsArchive {
         return Qwen4BufferSlice(buffer, offset: info.fileOffset - start)
     }
 
+    public func alignedCopy(_ name: String, dtype: String, context: Qwen4MetalContext) throws -> Qwen4BufferSlice {
+        let info = try info(name)
+        guard info.dtype == dtype else {
+            throw Qwen4ArchiveError.unexpectedType(tensor: name, expected: dtype, found: info.dtype)
+        }
+        let buffer = try context.makeResidentBuffer(length: info.byteCount, label: name)
+        try location(name).read(byteOffset: 0, count: info.byteCount, into: UInt(bitPattern: buffer.contents()))
+        return Qwen4BufferSlice(buffer)
+    }
+
     public func quantized(_ prefix: String, context: Qwen4MetalContext) throws -> Qwen4QuantizedMatrix {
         let weight = try info(prefix + ".weight")
         return Qwen4QuantizedMatrix(
-            weight: try slice(prefix + ".weight", dtype: "U32", context: context),
+            weight: try alignedCopy(prefix + ".weight", dtype: "U32", context: context),
             scales: try slice(prefix + ".scales", dtype: "BF16", context: context),
             biases: try slice(prefix + ".biases", dtype: "BF16", context: context),
             rows: weight.shape.dropLast().reduce(1, *), columns: weight.shape.last! * 8)

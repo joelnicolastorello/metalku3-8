@@ -47,80 +47,62 @@ kernel void qwen4_deltanet_step(
     device const bfloat* norm_weight        [[buffer(7)]],
     device float* output                    [[buffer(8)]],
     constant Qwen4DeltaNetParams& p         [[buffer(9)]],
-    uint r                                  [[thread_position_in_threadgroup]],
+    uint tid                                [[thread_position_in_threadgroup]],
+    uint threads                            [[threads_per_threadgroup]],
     uint head                               [[threadgroup_position_in_grid]],
     uint lane                               [[thread_index_in_simdgroup]],
-    uint simd_index                         [[simdgroup_index_in_threadgroup]]
+    uint simd_index                         [[simdgroup_index_in_threadgroup]],
+    uint simdgroups                         [[simdgroups_per_threadgroup]]
 ) {
-    threadgroup float shared_q[128];
-    threadgroup float shared_k[128];
-    threadgroup float partial[8];
+    threadgroup float4 shared_q[32];
+    threadgroup float4 shared_k[32];
+    threadgroup float shared_core[128];
+    threadgroup float shared_scale;
 
     const uint dim = p.head_dim;
     const uint key_dim = p.key_heads * dim;
     const uint source_head = head / (p.value_heads / p.key_heads);
-    const float qv = conv_out[source_head * dim + r];
-    const float kv = conv_out[key_dim + source_head * dim + r];
-    const float vv = conv_out[2u * key_dim + head * dim + r];
-
-    const float q_squares = simd_sum(qv * qv);
-    const float k_squares = simd_sum(kv * kv);
-    if (lane == 0) {
-        partial[simd_index * 2u] = q_squares;
-        partial[simd_index * 2u + 1u] = k_squares;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (simd_index == 0) {
-        const uint simdgroups = dim / 32u;
-        const float q_total = simd_sum(lane < simdgroups ? partial[lane * 2u] : 0.0f);
-        const float k_total = simd_sum(lane < simdgroups ? partial[lane * 2u + 1u] : 0.0f);
-        if (lane == 0) {
-            partial[0] = rsqrt(q_total + 1e-6f) * rsqrt(float(dim));
-            partial[1] = rsqrt(k_total + 1e-6f);
-        }
+        const float4 q = reinterpret_cast<device const float4*>(conv_out + source_head * dim)[lane];
+        const float4 k = reinterpret_cast<device const float4*>(conv_out + key_dim + source_head * dim)[lane];
+        const float q_total = simd_sum(dot(q, q));
+        const float k_total = simd_sum(dot(k, k));
+        shared_q[lane] = q * (rsqrt(q_total + 1e-6f) * rsqrt(float(dim)));
+        shared_k[lane] = k * rsqrt(k_total + 1e-6f);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    shared_q[r] = qv * partial[0];
-    shared_k[r] = kv * partial[1];
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const float beta = 1.0f / (1.0f + exp(-b[head]));
     const float shifted = a[head] + float(dt_bias[head]);
     const float softplus = shifted > 20.0f ? shifted : log(1.0f + exp(shifted));
     const float decay = exp(-exp(float(a_log[head])) * softplus);
+    const float4 k = shared_k[lane];
+    const float4 q = shared_q[lane];
+    device const float* values = conv_out + 2u * key_dim + head * dim;
 
-    device float4* row = reinterpret_cast<device float4*>(recurrent_state + (head * dim + r) * dim);
-    threadgroup const float4* k4 = reinterpret_cast<threadgroup const float4*>(shared_k);
-    threadgroup const float4* q4 = reinterpret_cast<threadgroup const float4*>(shared_q);
-    const uint quads = dim / 4u;
-    float memory = 0.0f;
-    for (uint c = 0; c < quads; ++c) {
-        const float4 s = row[c] * decay;
-        row[c] = s;
-        memory += dot(s, k4[c]);
-    }
-    const float4 delta = float4((vv - memory) * beta);
-    float core = 0.0f;
-    for (uint c = 0; c < quads; ++c) {
-        const float4 s = fma(k4[c], delta, row[c]);
-        row[c] = s;
-        core += dot(s, q4[c]);
-    }
-
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float core_squares = simd_sum(core * core);
-    if (lane == 0) {
-        partial[simd_index] = core_squares;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (simd_index == 0) {
-        const float total = simd_sum(lane < dim / 32u ? partial[lane] : 0.0f);
+    for (uint r = simd_index; r < dim; r += simdgroups) {
+        device float4* row = reinterpret_cast<device float4*>(recurrent_state + (head * dim + r) * dim);
+        float4 s = row[lane] * decay;
+        const float memory = simd_sum(dot(s, k));
+        s = fma(k, float4((values[r] - memory) * beta), s);
+        row[lane] = s;
+        const float core = simd_sum(dot(s, q));
         if (lane == 0) {
-            partial[0] = rsqrt(total / float(dim) + p.eps);
+            shared_core[r] = core;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint index = head * dim + r;
-    const float gate = 1.0f / (1.0f + exp(-z[index]));
-    output[index] = core * partial[0] * float(norm_weight[r]) * gate;
+    if (simd_index == 0) {
+        const float4 c = reinterpret_cast<threadgroup const float4*>(shared_core)[lane];
+        const float total = simd_sum(dot(c, c));
+        if (lane == 0) {
+            shared_scale = rsqrt(total / float(dim) + p.eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = tid; r < dim; r += threads) {
+        const uint index = head * dim + r;
+        const float gate = 1.0f / (1.0f + exp(-z[index]));
+        output[index] = shared_core[r] * shared_scale * float(norm_weight[r]) * gate;
+    }
 }
