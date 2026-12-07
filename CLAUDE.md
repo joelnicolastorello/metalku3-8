@@ -56,5 +56,10 @@ Sigue rigiendo:
   fp32, top-8 y softmax de los 8). Las pruebas con pesos reales (`Qwen4CheckpointKernelTests`,
   conexión hiper y router de la capa 0) corren solo si el modelo está en `~/models`; la batería
   completa pasa (51 y 17).
-- Próximo: experto compartido con su compuerta, expertos ruteados desde el caché, compuerta
-  `sigmoid` de DeltaNet, atención, PLE, mezclador final y el runner asíncrono.
+- 2026-12-07: MoE en `Metal/Qwen4/qwen4_moe.metal`: dos despachos para los 8 expertos ruteados
+  más el compartido y su compuerta. Las direcciones de cada experto van en una tabla de punteros
+  de GPU (`Qwen4ExpertTable`) que escribe la CPU, así el mismo núcleo lee de ranuras del caché o
+  directo del checkpoint. Probado contra la CPU con ranuras al azar y con los expertos reales
+  de la capa 0.
+- Próximo: DeltaNet con compuerta `sigmoid`, atención con indexador inactivo hasta 2.048,
+  PLE, embedding, mezclador final con `lm_head` y el runner asíncrono.

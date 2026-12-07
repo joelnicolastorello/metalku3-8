@@ -37,7 +37,7 @@ struct Qwen4RouterKernelTests {
             try gateBuffer.map { try $0.0.slice($0.1, dtype: "BF16", context: harness.context) }
             ?? Qwen4BufferSlice(try harness.buffer(gateBits, "gate"))
         let logits = try harness.empty(Self.experts, "logits")
-        let indices = try harness.empty(Self.topK, of: UInt32.self, "indices")
+        let indices = try harness.empty(Self.topK, "indices")
         let weights = try harness.empty(Self.topK, "weights")
         let buffers = Qwen4RouterBuffers(
             input: Qwen4BufferSlice(try harness.buffer(input, "input")), logits: Qwen4BufferSlice(logits),

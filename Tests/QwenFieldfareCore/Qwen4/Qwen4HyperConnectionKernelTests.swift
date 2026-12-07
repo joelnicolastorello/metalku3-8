@@ -63,6 +63,14 @@ struct Qwen4QuantizedHost {
         biases = (0..<groups).map { _ in qwen4BFloat16(Float.random(in: -8...(-7), using: &generator) * scale) }
     }
 
+    init(rows: Int, columns: Int, packed: [UInt8], scales: [UInt16], biases: [UInt16]) {
+        self.rows = rows
+        self.columns = columns
+        self.packed = packed
+        self.scales = scales
+        self.biases = biases
+    }
+
     init(archive: Qwen4SafetensorsArchive, prefix: String) throws {
         let info = try archive.info(prefix + ".weight")
         rows = info.shape.dropLast().reduce(1, *)
@@ -79,8 +87,8 @@ struct Qwen4QuantizedHost {
         return qwen4Float(fromBFloat16: scales[group]) * q + qwen4Float(fromBFloat16: biases[group])
     }
 
-    func multiply(_ input: [Float]) -> [Float] {
-        (0..<rows).map { row in
+    func multiply(_ input: [Float], rows range: Range<Int>? = nil) -> [Float] {
+        (range ?? 0..<rows).map { row in
             var acc: Double = 0
             for column in 0..<columns {
                 acc += Double(value(row: row, column: column)) * Double(input[column])

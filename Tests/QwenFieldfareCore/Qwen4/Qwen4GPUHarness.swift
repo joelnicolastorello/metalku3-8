@@ -21,8 +21,8 @@ final class Qwen4GPUHarness {
         return buffer
     }
 
-    func empty(_ count: Int, of type: (some Any).Type = Float.self, _ label: String) throws -> any MTLBuffer {
-        try context.makeResidentBuffer(length: count * MemoryLayout.stride(ofValue: type), label: label)
+    func empty(_ count: Int, _ label: String) throws -> any MTLBuffer {
+        try context.makeResidentBuffer(length: count * 4, label: label)
     }
 
     func run(_ encode: (any MTL4ComputeCommandEncoder) -> Void) throws {
