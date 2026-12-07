@@ -1,3 +1,13 @@
+metalku4
+
+metalku4 is derived from QwenFieldfare:
+https://github.com/tanishqpatil/qwen-fieldfare
+
+QwenFieldfare was created by Tanishq Patil and is distributed under the
+Apache License, Version 2.0. metalku4 adds a Qwen4-35B-A3B runtime written on
+the Metal 4 API (Qwen 4 Swift sources, Metal shaders, command line tool and
+tests), by Joel Nicolas Torello. The original QwenFieldfare notice follows.
+
 QwenFieldfare
 
 This distribution contains software derived from TurboFieldfare:

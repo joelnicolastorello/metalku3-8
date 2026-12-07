@@ -1,9 +1,85 @@
-<p align="center">
-  <img src="Sources/QwenFieldfareApp/Mac/Resources/qwenfieldfare-app-icon.png"
-       width="128" alt="QwenFieldfare app icon">
-</p>
+<h1 align="center">metalku4</h1>
 
-<h1 align="center">QwenFieldfare</h1>
+**Qwen4-35B-A3B on a 16 GB Mac, in Swift and Metal 4, streaming mixture-of-experts
+weights from the SSD.**
+
+metalku4 is a fork of [QwenFieldfare](https://github.com/tanishqpatil/qwen-fieldfare)
+by Tanishq Patil, which is itself derived from
+[TurboFieldfare](https://github.com/drumih/turbo-fieldfare) by Andrey Mikhaylov.
+It adds a new runtime for Qwen 4 (`Qwen4-35B-A3B`, MLX 4-bit text checkpoint)
+written directly on the Metal 4 API. The Qwen 3.6 runtime and Mac app inherited
+from QwenFieldfare are still in the tree and documented further down.
+
+[![Model: Qwen4-35B-A3B](https://img.shields.io/badge/Model-Qwen4--35B--A3B-6f42c1)](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit-text)
+[![Metal 4](https://img.shields.io/badge/Metal-4-5E5CE6)](https://developer.apple.com/metal/)
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-2ea44f)](LICENSE)
+
+> [!IMPORTANT]
+> Independent, experimental research project. It is not affiliated with,
+> sponsored by, or endorsed by the Qwen team, Alibaba, Apple, MLX, Hugging Face,
+> or the QwenFieldfare and TurboFieldfare authors.
+
+## Qwen 4 runtime
+
+### What it does
+
+- Runs `mlx-community/Qwen4-35B-A3B-4bit-text` (31.3 GB on disk) in about 5 GB
+  of memory. Dense weights stay resident; the 8 routed experts chosen for each
+  layer and token are read from the SSD into an LRU cache of expert slots.
+- Implements the Qwen 4 pieces that Qwen 3.6 does not have: 4-stream
+  hyper-connections, per-layer n-gram embeddings (PLE), gated full attention
+  with partial RoPE, a BF16 router, and the shared expert with its gate.
+- Uses the Metal 4 API throughout: `MTL4CommandQueue`, `MTL4Compiler`,
+  residency sets, argument tables, explicit barriers and shared events.
+
+### Status
+
+| | |
+| --- | --- |
+| Decode | 17.5 tok/s with 2,048 cache slots (5.2 GB footprint); 14.5 tok/s with 1,024 slots (3.3 GB). MacBook Air M5, 16 GB |
+| Prefill | Token by token, about 10 tok/s |
+| Correctness | Layer-by-layer agreement with the mlx-lm CPU reference, relative error around 1e-6; greedy argmax matches on 205 of 206 tokens (the difference is a router tie of 4e-6 between two experts) |
+| Context | Up to 4,096 tokens with full attention; past 2,048 this is an approximation because the sparse indexer is not implemented |
+| Sampling | Greedy only |
+| Interface | Command line (`Qwen4Generate`); the Mac app still runs Qwen 3.6 only |
+
+### Running Qwen 4
+
+```bash
+hf download mlx-community/Qwen4-35B-A3B-4bit-text --local-dir ~/models/Qwen4-35B-A3B-4bit-text
+```
+
+```bash
+swift build -c release --product Qwen4Generate
+```
+
+```bash
+.build/release/Qwen4Generate "Explain how a hash table handles collisions." 200
+```
+
+The model is read from `~/models/Qwen4-35B-A3B-4bit-text`. `QWEN4_EXPERT_SLOTS`
+sets the cache size (each slot is 1.77 MB). `--dump <dir>` writes the hidden
+state after each layer and the logits, for comparison against a reference.
+
+### What limits speed
+
+- Expert reads from the SSD (about 5 GB/s on the test machine) and a GPU that
+  works in short bursts between those reads, so it rarely reaches full clock.
+- Measured and rejected: speculative prefetch of the next layer's experts (55 %
+  hit rate, and the concurrent reads slowed the GPU), and `F_NOCACHE` reads (the
+  macOS file cache works as a free second-level expert cache).
+- Next: packing each expert into one contiguous read, batched prefill, the
+  sparse attention indexer, temperature sampling and the Mac app.
+
+### Tests
+
+`Scripts/test.sh` runs the suite. The Qwen 4 kernel tests compare each Metal
+kernel against a CPU reference; the ones that use real weights run only when
+the model is present in `~/models`.
+
+---
+
+## QwenFieldfare runtime (Qwen 3.6, inherited)
 
 **Local Qwen 3.6 35B-A3B Q4 mixture-of-experts inference near 5 GiB of Metal
 allocation.**
@@ -22,7 +98,6 @@ complete checkpoint resident.
 [![Swift 6.2](https://img.shields.io/badge/Swift-6.2-F05138?logo=swift&logoColor=white)](https://www.swift.org/)
 [![Metal 4](https://img.shields.io/badge/Metal-4-5E5CE6)](https://developer.apple.com/metal/)
 [![macOS 26+](https://img.shields.io/badge/macOS-26%2B-000000?logo=apple&logoColor=white)](https://www.apple.com/macos/)
-[![CI](https://github.com/tanishqpatil/qwen-fieldfare/actions/workflows/ci.yml/badge.svg)](https://github.com/tanishqpatil/qwen-fieldfare/actions/workflows/ci.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-2ea44f)](LICENSE)
 
 > [!IMPORTANT]
@@ -32,7 +107,7 @@ complete checkpoint resident.
 > progress. Measured decode performance does not yet match the full-resident
 > MLX reference.
 
-## What this project does
+### What this project does
 
 Qwen 3.6 35B-A3B is a mixture-of-experts model with 35 billion total
 parameters and approximately 3 billion activated parameters per token. Loading
@@ -46,7 +121,7 @@ slots and measured 4.928 GiB of Metal allocation during a 512-token run.
 The runtime is written directly in Swift and Metal. It is not a wrapper around
 MLX, llama.cpp, Ollama, or another inference engine.
 
-## Status at a glance
+### Status at a glance
 
 | Capability | Current status |
 | --- | --- |
@@ -62,7 +137,7 @@ MLX, llama.cpp, Ollama, or another inference engine.
 | Validated hardware | Apple M5, 32 GiB unified memory |
 | Current limitation | Text-only; the checkpoint's vision encoder is not implemented |
 
-## Requirements
+### Requirements
 
 - Apple Silicon Mac
 - macOS 26 or newer
@@ -76,7 +151,7 @@ The validated machine has 32 GiB unified memory. Lower-memory Macs have not yet
 been validated for this Qwen port and should not be advertised as supported
 until measured.
 
-## Quick start
+### Quick start
 
 ### 1. Download the model
 
@@ -135,7 +210,7 @@ The app loads the model lazily when the first prompt is sent. Open the
 diagnostics drawer to inspect context, cache occupancy, memory, prompt prefill,
 token latency, and generation rate.
 
-## Choose the model directory
+### Choose the model directory
 
 Use **Model → Choose Model Directory…** (`⇧⌘O`) or open the inspector and use
 **Model Management → Choose Model Directory…**. QwenFieldfare validates the
@@ -153,7 +228,7 @@ The model must use the exact compatible Qwen 3.6 35B-A3B MLX Q4 tensor names,
 shapes, affine quantization layout, tokenizer, and chat configuration. This is
 not a generic Safetensors runtime.
 
-## Mac app guide
+### Mac app guide
 
 ### Runtime modes
 
@@ -206,7 +281,7 @@ Press **Return** to send, **Shift+Return** for a newline, or use the stop button
 to cancel generation. **New Chat** clears retained conversation context without
 changing the loaded runtime.
 
-## Benchmark command line
+### Benchmark command line
 
 `QwenFieldfareBench` is the supported command-line Qwen entry point. It
 uses greedy generation so repeated runs can be compared exactly.
@@ -240,7 +315,7 @@ Useful benchmark options:
 Profiling changes instrumentation and should not be used for headline
 throughput comparisons.
 
-## Model format and packed experts
+### Model format and packed experts
 
 The production runtime reads the compatible MLX Safetensors checkpoint
 directly.
@@ -292,7 +367,7 @@ measured 25.04 tok/s and packed one-read storage measured 24.38 tok/s. The app
 therefore continues to use raw safetensors. Use `--packed-experts` only with
 `QwenFieldfareBench` for storage experiments.
 
-## Measured results
+### Measured results
 
 Machine: Apple M5 (`Mac17,2`), 32 GiB unified memory, macOS 26.6.2, Swift
 6.3.3. Results are workload-specific measurements, not hardware ceilings.
@@ -340,7 +415,7 @@ See the [local agent and memory plan](docs/AGENT_RUNTIME_PLAN.md) for proposed
 memory budgets, faster prompt processing, and OpenCode/Hermes server support.
 These server integrations are planned, not currently available.
 
-## How active-expert streaming works
+### How active-expert streaming works
 
 For each transformer layer and generated token:
 
@@ -356,7 +431,7 @@ Dense weights, recurrent DeltaNet state, FP16 full-attention KV state, and the
 expert cache have bounded ownership. The complete routed-expert bank is never
 allocated as Metal buffers in Active Expert Streaming mode.
 
-## Build and validation
+### Build and validation
 
 Build all release products:
 
@@ -398,7 +473,7 @@ Recent validation:
 - Complete release build: passed
 - `git diff --check`: passed
 
-## Repository map
+### Repository map
 
 | Path | Purpose |
 | --- | --- |
@@ -412,7 +487,7 @@ Recent validation:
 | `Tests/QwenFieldfareCore/` | Qwen correctness, cache, and storage validation |
 | `docs/` | Qwen active-streaming measurements and engineering notes |
 
-## Known limitations
+### Known limitations
 
 - Decode speed remains below the full-resident MLX reference.
 - The runtime is text-only; vision, audio, video, tool execution, and MTP
@@ -426,9 +501,17 @@ Recent validation:
   throughput on the validated machine.
 - Generated output can be incorrect. Verify important answers.
 
-## Attribution
+### Attribution
 
-This project is based on and derived from
+metalku4 is derived from
+[QwenFieldfare](https://github.com/tanishqpatil/qwen-fieldfare) by
+[Tanishq Patil](https://github.com/tanishqpatil), distributed under the Apache
+License 2.0. The Qwen 4 runtime (`Sources/QwenFieldfareCore/Qwen4`, the Metal 4
+shaders in `Sources/QwenFieldfareCore/Metal/Qwen4`, `Qwen4Generate` and their
+tests) was added in this fork by Joel Nicolas Torello. Everything else comes
+from QwenFieldfare and keeps its original authorship.
+
+QwenFieldfare is in turn based on and derived from
 [TurboFieldfare](https://github.com/drumih/turbo-fieldfare) by
 [Andrey Mikhaylov](https://github.com/drumih). The original project introduced
 the bounded-memory active-expert streaming design on Apple Silicon.
@@ -441,11 +524,11 @@ the [Apache License 2.0](LICENSE). Preserve the license and applicable
 attribution notices when redistributing source or binaries. See
 [NOTICE](NOTICE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
-QwenFieldfare is an independent community research project. It is not
+metalku4 and QwenFieldfare are independent community research projects. It is not
 affiliated with, sponsored by, or endorsed by the Qwen team, Alibaba, MLX,
 Hugging Face, Apple, or the original TurboFieldfare author.
 
-## Model license and redistribution
+### Model license and redistribution
 
 Model weights are separate from this source repository:
 
@@ -457,7 +540,7 @@ a separate copy or modification of the model, include the applicable license,
 model-card/source attribution, and a clear description of your changes. The
 upstream model repositories and their current files remain authoritative.
 
-## License
+### License
 
 Source and documentation in this repository are licensed under the
 [Apache License 2.0](LICENSE).
