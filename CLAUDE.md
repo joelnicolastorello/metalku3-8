@@ -50,5 +50,11 @@ Sigue rigiendo:
   2 pruebas comparan la GPU con una referencia en CPU con forma real (2.048 × 4, rango 256);
   la batería completa pasa (48 pruebas). Sin `@unchecked Sendable`: los tipos con buffers no son
   `Sendable` y los va a poseer el actor del runner.
-- Próximo: router BF16 con top-8, compuerta del experto compartido, compuerta `sigmoid` de
-  DeltaNet, PLE, mezclador final, carga de tensores de Qwen 4 y el runner asíncrono.
+- 2026-12-07: pesos bajados y verificados con las sha256 publicadas. `Qwen4SafetensorsArchive`
+  mapea los 7 archivos con `mmap` y entrega tensores como buffers sin copia (`bytesNoCopy`) que
+  entran al conjunto de residencia. Router en `Metal/Qwen4/qwen4_router.metal` (logits BF16 en
+  fp32, top-8 y softmax de los 8). Las pruebas con pesos reales (`Qwen4CheckpointKernelTests`,
+  conexión hiper y router de la capa 0) corren solo si el modelo está en `~/models`; la batería
+  completa pasa (51 y 17).
+- Próximo: experto compartido con su compuerta, expertos ruteados desde el caché, compuerta
+  `sigmoid` de DeltaNet, atención, PLE, mezclador final y el runner asíncrono.

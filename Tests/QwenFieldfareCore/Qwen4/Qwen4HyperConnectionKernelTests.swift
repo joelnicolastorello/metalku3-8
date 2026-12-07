@@ -20,8 +20,8 @@ struct Qwen4HyperConnectionKernelTests {
 
         let expected = fixture.reference.injectNorm(
             hyper: fixture.initialHyper, blockOutput: fixture.blockOutputValues, inject: fixture.injectValues)
-        #expect(maxRelativeError(fixture.read(fixture.hyper, count: expected.hyper.count), expected.hyper) < 1e-5)
-        #expect(maxRelativeError(fixture.read(fixture.normed, count: expected.normed.count), expected.normed) < 1e-4)
+        #expect(qwen4MaxRelativeError(fixture.read(fixture.hyper, count: expected.hyper.count), expected.hyper) < 1e-5)
+        #expect(qwen4MaxRelativeError(fixture.read(fixture.normed, count: expected.normed.count), expected.normed) < 1e-4)
     }
 
     @Test func mixMatchesReference() throws {
@@ -41,62 +41,42 @@ struct Qwen4HyperConnectionKernelTests {
             hyper: fixture.initialHyper, blockOutput: nil, inject: nil
         ).normed
         let expected = fixture.reference.mix(normed: normed)
-        #expect(maxRelativeError(fixture.read(fixture.down, count: expected.down.count), expected.down) < 1e-3)
-        #expect(maxRelativeError(fixture.read(fixture.mixed, count: expected.mixed.count), expected.mixed) < 1e-3)
-        #expect(maxRelativeError(fixture.read(fixture.inject, count: 4), expected.inject) < 1e-4)
+        #expect(qwen4MaxRelativeError(fixture.read(fixture.down, count: expected.down.count), expected.down) < 1e-3)
+        #expect(qwen4MaxRelativeError(fixture.read(fixture.mixed, count: expected.mixed.count), expected.mixed) < 1e-3)
+        #expect(qwen4MaxRelativeError(fixture.read(fixture.inject, count: 4), expected.inject) < 1e-4)
     }
 }
 
-private func maxRelativeError(_ actual: [Float], _ expected: [Float]) -> Float {
-    let scale = max(expected.map { abs($0) }.max() ?? 0, 1e-6)
-    var worst: Float = 0
-    for (a, e) in zip(actual, expected) {
-        worst = max(worst, abs(a - e) / scale)
-    }
-    return actual.count == expected.count ? worst : .infinity
-}
-
-private struct SeededGenerator: RandomNumberGenerator {
-    var state: UInt64
-
-    mutating func next() -> UInt64 {
-        state &+= 0x9E37_79B9_7F4A_7C15
-        var z = state
-        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
-        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
-        return z ^ (z >> 31)
-    }
-}
-
-private func bfloat16(_ value: Float) -> UInt16 {
-    UInt16(truncatingIfNeeded: value.bitPattern >> 16)
-}
-
-private func float(fromBFloat16 bits: UInt16) -> Float {
-    Float(bitPattern: UInt32(bits) << 16)
-}
-
-private struct QuantizedHost {
+struct Qwen4QuantizedHost {
     let rows: Int
     let columns: Int
     let packed: [UInt8]
     let scales: [UInt16]
     let biases: [UInt16]
 
-    init(rows: Int, columns: Int, scale: Float, generator: inout SeededGenerator) {
+    init(rows: Int, columns: Int, scale: Float, generator: inout Qwen4SeededGenerator) {
         self.rows = rows
         self.columns = columns
         packed = (0..<(rows * columns / 2)).map { _ in UInt8.random(in: 0...255, using: &generator) }
         let groups = rows * columns / 64
-        scales = (0..<groups).map { _ in bfloat16(Float.random(in: 0.2...1, using: &generator) * scale) }
-        biases = (0..<groups).map { _ in bfloat16(Float.random(in: -8...(-7), using: &generator) * scale) }
+        scales = (0..<groups).map { _ in qwen4BFloat16(Float.random(in: 0.2...1, using: &generator) * scale) }
+        biases = (0..<groups).map { _ in qwen4BFloat16(Float.random(in: -8...(-7), using: &generator) * scale) }
+    }
+
+    init(archive: Qwen4SafetensorsArchive, prefix: String) throws {
+        let info = try archive.info(prefix + ".weight")
+        rows = info.shape.dropLast().reduce(1, *)
+        columns = info.shape.last! * 8
+        packed = Array(try archive.bytes(prefix + ".weight"))
+        scales = qwen4Halfwords(try archive.bytes(prefix + ".scales"))
+        biases = qwen4Halfwords(try archive.bytes(prefix + ".biases"))
     }
 
     func value(row: Int, column: Int) -> Float {
         let byte = packed[(row * columns + column) / 2]
         let q = Float(column % 2 == 0 ? byte & 0xF : byte >> 4)
         let group = (row * columns + column) / 64
-        return float(fromBFloat16: scales[group]) * q + float(fromBFloat16: biases[group])
+        return qwen4Float(fromBFloat16: scales[group]) * q + qwen4Float(fromBFloat16: biases[group])
     }
 
     func multiply(_ input: [Float]) -> [Float] {
@@ -110,11 +90,11 @@ private struct QuantizedHost {
     }
 }
 
-private struct HyperReference {
+struct Qwen4HyperReference {
     let shape: Qwen4HyperShape
     let norm: [Float]
-    let down: QuantizedHost
-    let up: QuantizedHost
+    let down: Qwen4QuantizedHost
+    let up: Qwen4QuantizedHost
 
     func injectNorm(hyper: [Float], blockOutput: [Float]?, inject: [Float]?) -> (hyper: [Float], normed: [Float]) {
         var updated = hyper
@@ -162,7 +142,7 @@ private struct HyperReference {
 private final class HyperFixture {
     let context: Qwen4MetalContext
     let kernels: Qwen4HyperConnectionKernels
-    let reference: HyperReference
+    let reference: Qwen4HyperReference
     let initialHyper: [Float]
     let blockOutputValues: [Float]
     let injectValues: [Float]
@@ -182,7 +162,7 @@ private final class HyperFixture {
     init(seed: UInt64) throws {
         let shape = Qwen4HyperConnectionKernelTests.shape
         let hyperCount = shape.hidden * shape.streams
-        var generator = SeededGenerator(state: seed)
+        var generator = Qwen4SeededGenerator(state: seed)
         context = try Qwen4MetalContext()
         kernels = try Qwen4HyperConnectionKernels(
             context: context, shape: shape, downRows: Qwen4HyperConnectionKernelTests.downRows)
@@ -190,12 +170,12 @@ private final class HyperFixture {
         initialHyper = (0..<hyperCount).map { _ in Float.random(in: -3...3, using: &generator) }
         blockOutputValues = (0..<shape.hidden).map { _ in Float.random(in: -1...1, using: &generator) }
         injectValues = (0..<shape.streams).map { _ in Float.random(in: 0...2, using: &generator) }
-        let normBits = (0..<hyperCount).map { _ in bfloat16(Float.random(in: 0.5...1.5, using: &generator)) }
-        let downHost = QuantizedHost(
+        let normBits = (0..<hyperCount).map { _ in qwen4BFloat16(Float.random(in: 0.5...1.5, using: &generator)) }
+        let downHost = Qwen4QuantizedHost(
             rows: Qwen4HyperConnectionKernelTests.downRows, columns: hyperCount, scale: 0.02, generator: &generator)
-        let upHost = QuantizedHost(rows: hyperCount, columns: shape.lowrank, scale: 0.1, generator: &generator)
-        reference = HyperReference(
-            shape: shape, norm: normBits.map(float(fromBFloat16:)), down: downHost, up: upHost)
+        let upHost = Qwen4QuantizedHost(rows: hyperCount, columns: shape.lowrank, scale: 0.1, generator: &generator)
+        reference = Qwen4HyperReference(
+            shape: shape, norm: normBits.map(qwen4Float(fromBFloat16:)), down: downHost, up: upHost)
 
         hyper = try Self.buffer(context, initialHyper, "hyper")
         normed = try context.makeResidentBuffer(length: hyperCount * 4, label: "normed")
@@ -223,7 +203,7 @@ private final class HyperFixture {
         return buffer
     }
 
-    static func matrix(_ context: Qwen4MetalContext, _ host: QuantizedHost, _ label: String) throws
+    static func matrix(_ context: Qwen4MetalContext, _ host: Qwen4QuantizedHost, _ label: String) throws
         -> Qwen4QuantizedMatrix
     {
         Qwen4QuantizedMatrix(
