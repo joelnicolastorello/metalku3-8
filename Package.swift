@@ -31,10 +31,13 @@ let package = Package(
                 "Qwen4/Metal/Qwen4HyperConnectionKernels.swift",
                 "Qwen4/Metal/Qwen4MetalContext.swift",
                 "Qwen4/Metal/Qwen4MoeKernels.swift",
+                "Qwen4/Metal/Qwen4PLEKernels.swift",
                 "Qwen4/Metal/Qwen4RouterKernels.swift",
                 "Qwen4/Qwen4CheckpointLayout.swift",
+                "Qwen4/Qwen4ExpertCache.swift",
                 "Qwen4/Qwen4ModelConfiguration.swift",
                 "Qwen4/Qwen4NGramHasher.swift",
+                "Qwen4/Qwen4Runner.swift",
                 "Qwen4/Qwen4SafetensorsArchive.swift",
                 "Qwen4/Qwen4SupportedShape.swift",
                 "Runtime/Generation/QwenActiveStreamingMemoryConfiguration.swift",
@@ -82,6 +85,11 @@ let package = Package(
             name: "QwenFieldfareBench",
             dependencies: ["QwenFieldfareCore"],
             path: "Sources/QwenFieldfareBench"
+        ),
+        .executableTarget(
+            name: "Qwen4Generate",
+            dependencies: ["QwenFieldfareCore"],
+            path: "Sources/Qwen4Generate"
         ),
         .executableTarget(
             name: "QwenFieldfarePack",

@@ -65,5 +65,15 @@ Sigue rigiendo:
   3 y recurrencia fusionada con normalización y compuerta `sigmoid`) y `Qwen4GemvKernel` para las
   proyecciones de 4 bits. Coincide con la CPU en dos tokens seguidos con los pesos reales de la
   capa 0, incluidos ambos estados. La batería completa pasa (54 y 17).
-- Próximo: atención con compuerta de salida y RoPE parcial (el indexador no actúa hasta 2.048
-  tokens), PLE de la capa 1, embedding, mezclador final con `lm_head` y el runner asíncrono.
+- 2026-12-07: primer texto. Atención (`qwen4_attention.metal`, compuerta de salida y RoPE parcial,
+  probada con la capa 3 real), PLE de la capa 1 (`qwen4_ple.metal`, sin prueba propia todavía),
+  caché de expertos LRU que se llena con `pread` en paralelo (`Qwen4ExpertCache`, 1.024 ranuras,
+  1,8 GB), `Qwen4Runner` (síncrono: espera a la GPU en cada capa para leer el router) y el
+  ejecutable `Qwen4Generate` (`swift build -c release --product Qwen4Generate`, luego
+  `.build/release/Qwen4Generate "pregunta" tokens`). Responde bien preguntas cortas; decodifica a
+  11-18 tok/s con 2,2 GB de huella. Contexto hasta 4.096 con atención completa: pasando 2.048 es
+  una aproximación porque el indexador disperso no está hecho.
+- Próximo: validar de punta a punta contra la referencia de MLX capa por capa (la tarea larga de
+  código falló 7 de 14 tests y no se sabe si es el modelo o el runner), prueba del PLE, runner
+  asíncrono con eventos, expertos empaquetados en una lectura cada uno, prefill por lotes,
+  indexador disperso, muestreo con temperatura y la app.

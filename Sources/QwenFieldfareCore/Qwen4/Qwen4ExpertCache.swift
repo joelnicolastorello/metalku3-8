@@ -1,0 +1,106 @@
+import Foundation
+import Metal
+import Synchronization
+
+public struct Qwen4ExpertCacheStatistics: Sendable, Equatable {
+    public var hits = 0
+    public var misses = 0
+}
+
+public final class Qwen4ExpertCache {
+    let archive: Qwen4SafetensorsArchive
+    let arena: any MTLBuffer
+    let capacity: Int
+    let expertsPerLayer: Int
+    var slotOfKey: [Int: Int] = [:]
+    var keyOfSlot: [Int]
+    var lastUse: [UInt64]
+    var clock: UInt64 = 0
+    public private(set) var statistics = Qwen4ExpertCacheStatistics()
+
+    public init(context: Qwen4MetalContext, archive: Qwen4SafetensorsArchive, capacity: Int, expertsPerLayer: Int) throws {
+        self.archive = archive
+        self.capacity = capacity
+        self.expertsPerLayer = expertsPerLayer
+        arena = try context.makeResidentBuffer(
+            length: capacity * Qwen4ExpertAddresses.slotByteLength, label: "qwen4.experts.arena")
+        keyOfSlot = Array(repeating: -1, count: capacity)
+        lastUse = Array(repeating: 0, count: capacity)
+    }
+
+    public func acquire(layer: Int, experts: [Int]) throws -> [Qwen4ExpertAddresses] {
+        clock += 1
+        var slots = [Int](repeating: -1, count: experts.count)
+        for (position, expert) in experts.enumerated() {
+            if let slot = slotOfKey[layer * expertsPerLayer + expert] {
+                slots[position] = slot
+                lastUse[slot] = clock
+                statistics.hits += 1
+            }
+        }
+        var misses: [(position: Int, slot: Int, expert: Int)] = []
+        for (position, expert) in experts.enumerated() where slots[position] < 0 {
+            let victim = lastUse.indices.min { lastUse[$0] < lastUse[$1] }!
+            if keyOfSlot[victim] >= 0 {
+                slotOfKey[keyOfSlot[victim]] = nil
+            }
+            keyOfSlot[victim] = layer * expertsPerLayer + expert
+            slotOfKey[layer * expertsPerLayer + expert] = victim
+            lastUse[victim] = clock
+            slots[position] = victim
+            misses.append((position, victim, expert))
+            statistics.misses += 1
+        }
+        if !misses.isEmpty {
+            try fill(layer: layer, misses: misses.map { ($0.slot, $0.expert) })
+        }
+        return slots.map { Qwen4ExpertAddresses(slotAddress: arena.gpuAddress + UInt64($0 * Qwen4ExpertAddresses.slotByteLength)) }
+    }
+
+    func fill(layer: Int, misses: [(slot: Int, expert: Int)]) throws {
+        let prefix = "model.layers.\(layer).mlp.switch_mlp."
+        var parts: [(range: Qwen4FileRange, bytes: Int)] = []
+        for projection in ["gate_proj", "up_proj", "down_proj"] {
+            let name = prefix + projection
+            parts.append((try archive.location(name + ".weight"), Qwen4ExpertAddresses.projectionWeightBytes))
+            parts.append((try archive.location(name + ".scales"), Qwen4ExpertAddresses.projectionGroupBytes))
+            parts.append((try archive.location(name + ".biases"), Qwen4ExpertAddresses.projectionGroupBytes))
+        }
+        var offsets: [Int] = []
+        var running = 0
+        for part in parts {
+            offsets.append(running)
+            running += part.bytes
+        }
+        let base = UInt(bitPattern: arena.contents())
+        let partList = parts
+        let offsetList = offsets
+        let failures = Qwen4FailureBox()
+        DispatchQueue.concurrentPerform(iterations: misses.count * partList.count) { index in
+            let miss = misses[index / partList.count]
+            let part = index % partList.count
+            let destination = base + UInt(miss.slot * Qwen4ExpertAddresses.slotByteLength + offsetList[part])
+            do {
+                try partList[part].range.read(
+                    byteOffset: miss.expert * partList[part].bytes, count: partList[part].bytes, into: destination)
+            } catch {
+                failures.record(error)
+            }
+        }
+        if let error = failures.first {
+            throw error
+        }
+    }
+}
+
+final class Qwen4FailureBox: Sendable {
+    let storage = Mutex<(any Error)?>(nil)
+
+    func record(_ error: any Error) {
+        storage.withLock { if $0 == nil { $0 = error } }
+    }
+
+    var first: (any Error)? {
+        storage.withLock { $0 }
+    }
+}

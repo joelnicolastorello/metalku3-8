@@ -99,7 +99,7 @@ kernel void qwen4_attention_decode(
     uint simd_index                         [[simdgroup_index_in_threadgroup]]
 ) {
     threadgroup float query[512];
-    threadgroup float scores[2048];
+    threadgroup float scores[4096];
     threadgroup float partial[32];
     const uint dim = p.head_dim;
     const uint length = step.position + 1u;

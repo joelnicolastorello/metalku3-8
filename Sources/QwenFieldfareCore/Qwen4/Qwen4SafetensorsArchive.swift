@@ -37,6 +37,26 @@ public struct Qwen4TensorInfo: Sendable, Equatable {
     public let byteCount: Int
 }
 
+public struct Qwen4FileRange: Sendable {
+    public let descriptor: Int32
+    public let fileOffset: Int
+    public let byteCount: Int
+
+    public func read(byteOffset: Int, count: Int, into address: UInt) throws {
+        precondition(byteOffset + count <= byteCount)
+        guard let destination = UnsafeMutableRawPointer(bitPattern: address) else { return }
+        var done = 0
+        while done < count {
+            let result = pread(descriptor, destination + done, count - done, off_t(fileOffset + byteOffset + done))
+            if result < 0 && errno == EINTR {
+                continue
+            }
+            guard result > 0 else { throw Qwen4ArchiveError.unreadableShard("descriptor \(descriptor)") }
+            done += result
+        }
+    }
+}
+
 public final class Qwen4SafetensorsArchive {
     final class MappedShard {
         let path: String
@@ -149,6 +169,12 @@ public final class Qwen4SafetensorsArchive {
     public func bytes(_ name: String) throws -> UnsafeRawBufferPointer {
         let info = try info(name)
         return UnsafeRawBufferPointer(start: shards[info.shard].base + info.fileOffset, count: info.byteCount)
+    }
+
+    public func location(_ name: String) throws -> Qwen4FileRange {
+        let info = try info(name)
+        return Qwen4FileRange(
+            descriptor: shards[info.shard].descriptor, fileOffset: info.fileOffset, byteCount: info.byteCount)
     }
 
     public func slice(_ name: String, dtype: String, context: Qwen4MetalContext) throws -> Qwen4BufferSlice {

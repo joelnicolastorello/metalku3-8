@@ -104,7 +104,7 @@ public final class Qwen4AttentionKernels {
     let table: any MTL4ArgumentTable
 
     public init(context: Qwen4MetalContext, shape: Qwen4AttentionShape) throws {
-        precondition(shape.headDim == 256 && shape.maxPositions <= 2048, "decode keeps one head and its scores in threadgroup memory")
+        precondition(shape.headDim == 256 && shape.maxPositions <= 4096, "decode keeps one head and its scores in threadgroup memory")
         precondition(shape.queryHeads % shape.kvHeads == 0)
         self.shape = shape
         gemv = try Qwen4GemvKernel(context: context, shapes: shape.gemvShapes)
