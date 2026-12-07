@@ -1,6 +1,6 @@
-# Qwen4 Fieldfare
+# metalku4 (carpeta qwen4-fieldfare)
 
-Fork de QwenFieldfare para correr Qwen4-35B-A3B (texto, MLX 4 bits) con Swift y Metal. Plan,
+Publicado como metalku4. Fork de QwenFieldfare para correr Qwen4-35B-A3B (texto, MLX 4 bits) con Swift y Metal. Plan,
 fases y diferencias con Qwen 3.6 en `plan.md`. Lo propio del motor de origen está en `AGENTS.md`.
 
 ## Excepción declarada al estándar (pedido del usuario, 2026-12-07)
@@ -26,8 +26,14 @@ Sigue rigiendo:
 
 ## Remotos y ramas
 
+- `origin`: github.com/joelnicolastorello/metalku4 (público, fork de github del upstream).
+  La rama local `qwen4` se sube a `main` de origin (`git push origin qwen4:main`).
 - `upstream`: github.com/tanishqpatil/qwen-fieldfare. No se empuja ahí.
-- Rama de trabajo: `qwen4`.
+- Autoría de los commits: nombre y correo no-reply de github fijados en la configuración local
+  del repositorio.
+- La atribución a QwenFieldfare y TurboFieldfare (licencia Apache 2.0) está en `README.md`,
+  `NOTICE` y `CITATION.cff`; no se quita. Al autor se le avisó por cortesía en
+  github.com/tanishqpatil/qwen-fieldfare/issues/1 (2026-12-07).
 
 ## Modelo
 
