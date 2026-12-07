@@ -3,6 +3,15 @@ import QwenFieldfareCore
 
 var arguments = Array(CommandLine.arguments.dropFirst())
 var dumpDirectory: URL?
+var effort = "off"
+if let flag = arguments.firstIndex(of: "--effort"), flag + 1 < arguments.count {
+    effort = arguments[flag + 1]
+    arguments.removeSubrange(flag...(flag + 1))
+}
+guard ["off", "low", "high", "xhigh"].contains(effort) else {
+    print("--effort must be off, low, high or xhigh")
+    exit(2)
+}
 if let flag = arguments.firstIndex(of: "--dump"), flag + 1 < arguments.count {
     dumpDirectory = URL(fileURLWithPath: arguments[flag + 1])
     arguments.removeSubrange(flag...(flag + 1))
@@ -14,10 +23,10 @@ let modelDirectory = FileManager.default.homeDirectoryForCurrentUser.appendingPa
 let loadStarted = Date()
 let tokenizer = try await QwenTokenizer.load(from: modelDirectory)
 let slots = ProcessInfo.processInfo.environment["QWEN4_EXPERT_SLOTS"].flatMap(Int.init) ?? Qwen4RunnerOptions().expertCacheSlots
-let runner = try Qwen4Runner(modelDirectory: modelDirectory, options: Qwen4RunnerOptions(maxPositions: 4096, expertCacheSlots: slots))
+let runner = try Qwen4Runner(modelDirectory: modelDirectory, options: Qwen4RunnerOptions(maxPositions: Qwen4AttentionKernels.maxPositions, expertCacheSlots: slots))
 print(String(format: "loaded in %.1f s", Date().timeIntervalSince(loadStarted)))
 
-let text = "<|im_start|>user\n\(prompt)<|im_end|>\n<|im_start|>assistant\n<think></think>"
+let text = "<|im_start|>system\nReasoning effort is set to \(effort).<|im_end|>\n<|im_start|>user\n\(prompt)<|im_end|>\n<|im_start|>assistant\n<think>" + (effort == "off" ? "</think>" : "")
 let promptTokens = tokenizer.encode(text).map(Int.init)
 print("prompt tokens: \(promptTokens.count)")
 
@@ -48,7 +57,7 @@ let endTokens = Set([runner.configuration.eosTokenId] + tokenizer.encode("<|im_e
 var generated: [Int32] = []
 var printed = ""
 let decodeStarted = Date()
-while generated.count < maxTokens, !endTokens.contains(next), runner.contextLength < 4096 {
+while generated.count < maxTokens, !endTokens.contains(next), runner.contextLength < Qwen4AttentionKernels.maxPositions {
     generated.append(Int32(next))
     let decoded = tokenizer.decode(generated)
     print(decoded.dropFirst(printed.count), terminator: "")
