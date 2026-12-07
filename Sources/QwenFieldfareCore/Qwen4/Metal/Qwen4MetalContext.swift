@@ -22,7 +22,7 @@ public enum Qwen4MetalError: Error, LocalizedError, Equatable {
 }
 
 public final class Qwen4MetalContext {
-    static let shaderModules = ["qwen4_hyper", "qwen4_router", "qwen4_moe", "qwen4_deltanet"]
+    static let shaderModules = ["qwen4_hyper", "qwen4_router", "qwen4_moe", "qwen4_deltanet", "qwen4_attention"]
 
     public let device: any MTLDevice
     public let queue: any MTL4CommandQueue
