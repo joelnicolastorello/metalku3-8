@@ -5,10 +5,12 @@ import Metal
 public struct Qwen4RunnerOptions: Sendable {
     public var maxPositions: Int
     public var expertCacheSlots: Int
+    public var maxLayers: Int?
 
-    public init(maxPositions: Int = 2048, expertCacheSlots: Int = 2048) {
+    public init(maxPositions: Int = 2048, expertCacheSlots: Int = 1536, maxLayers: Int? = nil) {
         self.maxPositions = maxPositions
         self.expertCacheSlots = expertCacheSlots
+        self.maxLayers = maxLayers
     }
 }
 
@@ -31,7 +33,7 @@ public final class Qwen4Runner {
         let attentionHyper: Qwen4HyperConnectionWeights
         let mlpHyper: Qwen4HyperConnectionWeights
         let mixer: Mixer
-        let routerGate: Qwen4BufferSlice
+        let routerGate: Qwen4QuantizedMatrix
         let sharedExpert: Qwen4ExpertAddresses
         let sharedGate: Qwen4QuantAddresses
     }
@@ -58,6 +60,7 @@ public final class Qwen4Runner {
     let lmHead: Qwen4QuantizedMatrix
     let lmHeadKernel: Qwen4GemvKernel
     let embedding: (weight: UnsafeRawBufferPointer, scales: UnsafeRawBufferPointer, biases: UnsafeRawBufferPointer)
+    let embeddingGroupSize: Int
     let hyperBuffers: Qwen4HyperConnectionBuffers
     let blockOutput: any MTLBuffer
     let routerBuffers: Qwen4RouterBuffers
@@ -90,10 +93,14 @@ public final class Qwen4Runner {
         let shape = Qwen4HyperShape(configuration: configuration)
         hyper = try Qwen4HyperConnectionKernels(context: context, shape: shape, downRows: shape.lowrank + streams)
         mixerHyper = try Qwen4HyperConnectionKernels(context: context, shape: shape, downRows: shape.lowrank)
+        let gateScales = try archive.info("model.layers.0.mlp.gate.scales")
+        let gateGroupSize = hidden / gateScales.shape.last!
         router = try Qwen4RouterKernels(
-            context: context, experts: configuration.numExperts, columns: hidden, topK: routed)
+            context: context, experts: configuration.numExperts, columns: hidden, topK: routed,
+            groupSize: gateGroupSize)
         moe = try Qwen4MoeKernels(
-            context: context, hidden: hidden, intermediate: configuration.moeIntermediateSize, routed: routed)
+            context: context, hidden: hidden, intermediate: configuration.moeIntermediateSize, routed: routed,
+            groupSize: configuration.groupSize, gateGroupSize: gateGroupSize)
         let deltaShape = Qwen4DeltaNetShape(configuration: configuration)
         deltaNet = try Qwen4DeltaNetKernels(context: context, shape: deltaShape)
         let attentionShape = Qwen4AttentionShape(configuration: configuration, maxPositions: options.maxPositions)
@@ -101,13 +108,17 @@ public final class Qwen4Runner {
         ple = try Qwen4PLEKernels(context: context, configuration: configuration, hyper: hyper)
 
         func hyperWeights(_ prefix: String) throws -> Qwen4HyperConnectionWeights {
-            Qwen4HyperConnectionWeights(
-                norm: try archive.slice(prefix + ".hc_norm.weight", dtype: "BF16", context: context),
-                down: try archive.quantized(prefix + ".input_mix_weight_down", context: context),
+            let injects = archive.tensors[prefix + ".block_inject_weight.weight"] != nil
+            return Qwen4HyperConnectionWeights(
+                norm: try archive.centeredNorm(prefix + ".hc_norm.weight", context: context),
+                down: injects
+                    ? try archive.quantizedConcatenated(
+                        [prefix + ".input_mix_weight_down", prefix + ".block_inject_weight"], context: context)
+                    : try archive.quantized(prefix + ".input_mix_weight_down", context: context),
                 up: try archive.quantized(prefix + ".input_mix_weight_up", context: context))
         }
         var layers: [Layer] = []
-        for (index, type) in configuration.layerTypes.enumerated() {
+        for (index, type) in configuration.layerTypes.enumerated().prefix(options.maxLayers ?? configuration.layerTypes.count) {
             let prefix = "model.layers.\(index)"
             let mixer: Mixer
             switch type {
@@ -126,10 +137,10 @@ public final class Qwen4Runner {
                     attentionHyper: try hyperWeights(prefix + ".attn_hyper_connection"),
                     mlpHyper: try hyperWeights(prefix + ".mlp_hyper_connection"),
                     mixer: mixer,
-                    routerGate: try archive.slice(prefix + ".mlp.gate.weight", dtype: "BF16", context: context),
+                    routerGate: try archive.quantized(prefix + ".mlp.gate", bits: 8, context: context),
                     sharedExpert: Qwen4ExpertAddresses(gate: shared[0], up: shared[1], down: shared[2]),
                     sharedGate: Qwen4QuantAddresses(
-                        try archive.quantized(prefix + ".mlp.shared_expert_gate", context: context))))
+                        try archive.quantized(prefix + ".mlp.shared_expert_gate", bits: 8, context: context))))
         }
         self.layers = layers
 
@@ -137,24 +148,27 @@ public final class Qwen4Runner {
             throw Qwen4ConfigurationError.unsupportedValue(field: "ple_layer_ids", expected: "one layer", found: "none")
         }
         pleLayer = pleIndex
+        let hasher = Qwen4NGramHasher(configuration: configuration, pleLayerIndex: 0)
         pleWeights = try Qwen4PLEWeights(
-            archive: archive, layer: pleIndex, heads: configuration.ngramHeads, context: context)
+            archive: archive, layer: pleIndex, configuration: configuration, headVocabSizes: hasher.headVocabSizes,
+            context: context)
         pleState = try Qwen4PLEState(
             context: context, channels: hidden * streams, stateLength: ple.convStateLength)
         pleScratch = try Qwen4PLEScratch(
             context: context, hidden: hidden, streams: streams, embedDim: configuration.pleEmbedDim)
-        hasher = Qwen4NGramHasher(configuration: configuration, pleLayerIndex: 0)
+        self.hasher = hasher
         history = hasher.makeHistory()
 
         finalHyper = try hyperWeights("model.hyper_connection_mixer")
         lmHead = try archive.quantized("lm_head", context: context)
         lmHeadKernel = try Qwen4GemvKernel(
-            context: context, shapes: [Qwen4GemvShape(rows: lmHead.rows, columns: lmHead.columns)])
+            context: context, shapes: [Qwen4GemvShape(rows: lmHead.rows, columns: lmHead.columns, groupSize: lmHead.groupSize)])
         embedding = (
             try archive.bytes("model.embed_tokens.weight"), try archive.bytes("model.embed_tokens.scales"),
             try archive.bytes("model.embed_tokens.biases")
         )
 
+        embeddingGroupSize = hidden / (try archive.info("model.embed_tokens.scales")).shape.last!
         hyperBuffers = Qwen4HyperConnectionBuffers(
             hyper: Qwen4BufferSlice(try context.makeResidentBuffer(length: hidden * streams * 4, label: "qwen4.hyper")),
             normed: Qwen4BufferSlice(try context.makeResidentBuffer(length: hidden * streams * 4, label: "qwen4.normed")),
@@ -177,7 +191,9 @@ public final class Qwen4Runner {
         expertTable = try Qwen4ExpertTable(context: context, routed: routed, label: "qwen4.expertTable")
         experts = try Qwen4ExpertCache(
             context: context, archive: archive, capacity: options.expertCacheSlots,
-            expertsPerLayer: configuration.numExperts)
+            expertsPerLayer: configuration.numExperts,
+            layout: Qwen4ExpertLayout(
+                hidden: hidden, intermediate: configuration.moeIntermediateSize, groupSize: configuration.groupSize))
         deltaNetScratch = try Qwen4DeltaNetScratch(context: context, shape: deltaShape)
         attentionScratch = try Qwen4AttentionScratch(context: context, shape: attentionShape)
         step = try Qwen4StepState(context: context)
@@ -332,7 +348,8 @@ public final class Qwen4Runner {
 
     func writeEmbedding(token: Int) {
         let hidden = configuration.hiddenSize
-        let groups = hidden / 64
+        let groupSize = embeddingGroupSize
+        let groups = hidden / groupSize
         let destination = hyperBuffers.hyper.buffer.contents().bindMemory(to: Float.self, capacity: hidden * configuration.hcCount)
         let packed = embedding.weight.baseAddress! + token * hidden / 2
         for group in 0..<groups {
@@ -340,8 +357,8 @@ public final class Qwen4Runner {
             let biasBits = embedding.biases.loadUnaligned(fromByteOffset: (token * groups + group) * 2, as: UInt16.self)
             let scale = Float(bitPattern: UInt32(scaleBits) << 16)
             let bias = Float(bitPattern: UInt32(biasBits) << 16)
-            for j in 0..<64 {
-                let column = group * 64 + j
+            for j in 0..<groupSize {
+                let column = group * groupSize + j
                 let byte = packed.load(fromByteOffset: column / 2, as: UInt8.self)
                 let value = scale * Float(column % 2 == 0 ? byte & 0xF : byte >> 4) + bias
                 for stream in 0..<configuration.hcCount {

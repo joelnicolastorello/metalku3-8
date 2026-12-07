@@ -23,7 +23,7 @@ import Testing
         let configuration = try Qwen4Fixtures.configuration().text
         let tables = Qwen4CheckpointLayout.requiredTensorNames(configuration: configuration)
             .filter { $0.contains("ngram_embedding") }
-        #expect(tables.count == 48)
+        #expect(tables.count == 384)
         #expect(tables.allSatisfy { $0.hasPrefix("model.layers.1.ple.") })
     }
 }

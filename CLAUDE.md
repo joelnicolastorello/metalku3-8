@@ -1,7 +1,38 @@
-# metalku4 (carpeta qwen4-fieldfare)
+# metalku3-8 (carpeta metalku3-8, copia de metalku4)
 
-Publicado como metalku4. Fork de QwenFieldfare para correr Qwen4-35B-A3B (texto, MLX 4 bits) con Swift y Metal. Plan,
-fases y diferencias con Qwen 3.6 en `plan.md`. Lo propio del motor de origen está en `AGENTS.md`.
+Adaptación de metalku4 a Qwen3.8-Flash-Next (texto, MLX 4 bits, mezcla de expertos de 512) con Swift y Metal. Plan y
+diferencias en `plan-3-8.md`. Los pesos se bajan con `bajar-pesos.sh` (reanudable). La carpeta es un clon de
+github.com/joelnicolastorello/metalku4: todavía no tiene remoto propio ni commits; no empujar a metalku4 desde acá.
+El resto de este archivo es de metalku4 (Qwen4-35B-A3B) y sigue valiendo salvo donde diga lo contrario.
+
+**La Mac es una Air sin ventilador (2026-12-07):** compilar con `nice -n 19`, pruebas filtradas y cortas, sin
+mediciones largas; borrar `.build/` al terminar.
+
+## Estado de metalku3-8 (2026-12-07)
+
+- Perfil nuevo en `Qwen4SupportedShape` (acepta Qwen4-35B-A3B y Qwen3.8-Flash-Next). El runner solo carga el 3.8: router
+  y compuerta compartida de 8 bits, tensores con prefijo `language_model.` (el archivo lo quita) y
+  `block_inject_weight` aparte (se concatena a la «down» al cargar).
+- Grupo de cuantización como dato (`Qwen4QuantizedMatrix.groupSize`, `bits`): 32 en el cuerpo, 64 en router y compuerta.
+  GEMV, MoE, router y up-mix soportan colas (2560, 640 y 320 no son múltiplos de 1024 ni 256) y 512 expertos
+  (top-k con 1024 hilos). PLE con 128 fragmentos de filas sobre una tabla global.
+- Probado en GPU contra la CPU (sin pesos): hiperconexión, MoE con ranuras al azar, router de 8 bits. Las pruebas
+  de config, hash de n-gramas y mapa de tensores pasan con el índice del 3.8 (3.434 tensores de texto).
+- Descarga completa y verificada (22 archivos, tamaños contra sus cabeceras). Pruebas con pesos reales de las capas 0, 1
+  y 3 pasan; la batería completa pasa (55 y 17).
+- Dos hallazgos que hacían basura el texto: (1) las normas RMS del 3.8 vienen centradas en cero y la referencia usa
+  `1 + peso` (hc_norm, q_norm, k_norm, norm_key, norm_query, norm_conv; `centeredNorm` lo aplica al cargar en bf16);
+  la norma de DeltaNet no se toca; (2) safetensors no alinea los tensores y la GPU lee mal un BF16 en offset impar:
+  todo tensor pequeño se copia alineado (`slice` ya copia).
+- Validado contra mlx-vlm 0.8.4 en CPU con 1 y 2 capas (incluye PLE, MoE y lm_head): mismo token más probable y
+  correlación 0,9999 en los logits. Texto con las 48 capas: responde bien en español. `QWEN4_LAYERS=n` limita las
+  capas (para comparar); la referencia vive en el scratchpad de la sesión (venv con mlx y mlx-vlm 0.8.4, `ref2.py`).
+- Rendimiento en el M5 de 16 GB (Air): decodificación ≈ 6 tok/s con 1.536 ranuras (4,7 GB); lo domina la lectura de
+  expertos del SSD (unos 3 MB por experto, 10 por capa). Prefill ≈ 5,6 tok/s. Sin commit todavía.
+- Pendiente: empaquetar expertos en un archivo propio, prefill por lotes, indexador disperso (contexto > 2.048),
+  remoto y commit propio.
+- Caché de expertos (2026-12-07, 80 tokens): 1.536 ranuras 5,98 tok/s; 2.048 5,71; 2.560 4,21. Más ranuras bajan los fallos
+  (18.767, 16.129, 14.287) pero suben la espera de GPU (8,5, 12,6, 30,2 s): queda 1.536 por defecto.
 
 ## Excepción declarada al estándar (pedido del usuario, 2026-12-07)
 
@@ -37,7 +68,8 @@ Sigue rigiendo:
 
 ## Modelo
 
-- Pesos: `mlx-community/Qwen4-35B-A3B-4bit-text` en `~/models/Qwen4-35B-A3B-4bit-text` (31,3 GB).
+- Pesos de metalku3-8: `mlx-community/Qwen3.8-Flash-Next-4bit` revisión `07b5dc6c` en `~/models/Qwen3.8-Flash-Next-4bit` (111,5 GB).
+- Pesos de metalku4: `mlx-community/Qwen4-35B-A3B-4bit-text` en `~/models/Qwen4-35B-A3B-4bit-text` (31,3 GB).
   Nunca se suben ni se copian al repositorio.
 - Un solo proceso que cargue el modelo a la vez.
 

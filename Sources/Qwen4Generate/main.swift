@@ -18,15 +18,15 @@ if let flag = arguments.firstIndex(of: "--dump"), flag + 1 < arguments.count {
 }
 let prompt = arguments.first ?? "Hola, ¿quién sos?"
 let maxTokens = arguments.dropFirst().first.flatMap(Int.init) ?? 64
-let modelDirectory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("models/Qwen4-35B-A3B-4bit-text")
+let modelDirectory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("models/Qwen3.8-Flash-Next-4bit")
 
 let loadStarted = Date()
 let tokenizer = try await QwenTokenizer.load(from: modelDirectory)
 let slots = ProcessInfo.processInfo.environment["QWEN4_EXPERT_SLOTS"].flatMap(Int.init) ?? Qwen4RunnerOptions().expertCacheSlots
-let runner = try Qwen4Runner(modelDirectory: modelDirectory, options: Qwen4RunnerOptions(maxPositions: Qwen4AttentionKernels.maxPositions, expertCacheSlots: slots))
+let runner = try Qwen4Runner(modelDirectory: modelDirectory, options: Qwen4RunnerOptions(maxPositions: Qwen4AttentionKernels.maxPositions, expertCacheSlots: slots, maxLayers: ProcessInfo.processInfo.environment["QWEN4_LAYERS"].flatMap(Int.init)))
 print(String(format: "loaded in %.1f s", Date().timeIntervalSince(loadStarted)))
 
-let text = "<|im_start|>system\nReasoning effort is set to \(effort).<|im_end|>\n<|im_start|>user\n\(prompt)<|im_end|>\n<|im_start|>assistant\n<think>" + (effort == "off" ? "</think>" : "")
+let text = "<|im_start|>user\n\(prompt)<|im_end|>\n<|im_start|>assistant\n" + (effort == "off" ? "<think>\n\n</think>\n\n" : "<think>\n")
 let promptTokens = tokenizer.encode(text).map(Int.init)
 print("prompt tokens: \(promptTokens.count)")
 

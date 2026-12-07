@@ -10,6 +10,7 @@ public struct Qwen4AttentionShape: Sendable {
     public let maxPositions: Int
     public let epsilon: Float
     public let ropeTheta: Float
+    public let groupSize: Int
 
     public init(configuration: Qwen4TextConfiguration, maxPositions: Int) {
         hidden = configuration.hiddenSize
@@ -20,6 +21,7 @@ public struct Qwen4AttentionShape: Sendable {
         self.maxPositions = maxPositions
         epsilon = Float(configuration.rmsNormEps)
         ropeTheta = Float(configuration.ropeTheta)
+        groupSize = configuration.groupSize
     }
 
     public var queryDim: Int { queryHeads * headDim }
@@ -28,9 +30,9 @@ public struct Qwen4AttentionShape: Sendable {
 
     var gemvShapes: Set<Qwen4GemvShape> {
         [
-            Qwen4GemvShape(rows: 2 * queryDim, columns: hidden),
-            Qwen4GemvShape(rows: kvDim, columns: hidden),
-            Qwen4GemvShape(rows: hidden, columns: queryDim),
+            Qwen4GemvShape(rows: 2 * queryDim, columns: hidden, groupSize: groupSize),
+            Qwen4GemvShape(rows: kvDim, columns: hidden, groupSize: groupSize),
+            Qwen4GemvShape(rows: hidden, columns: queryDim, groupSize: groupSize),
         ]
     }
 }
@@ -49,8 +51,8 @@ public struct Qwen4AttentionWeights {
         k = try archive.quantized(prefix + ".k_proj", context: context)
         v = try archive.quantized(prefix + ".v_proj", context: context)
         o = try archive.quantized(prefix + ".o_proj", context: context)
-        qNorm = try archive.slice(prefix + ".q_norm.weight", dtype: "BF16", context: context)
-        kNorm = try archive.slice(prefix + ".k_norm.weight", dtype: "BF16", context: context)
+        qNorm = try archive.centeredNorm(prefix + ".q_norm.weight", context: context)
+        kNorm = try archive.centeredNorm(prefix + ".k_norm.weight", context: context)
     }
 }
 

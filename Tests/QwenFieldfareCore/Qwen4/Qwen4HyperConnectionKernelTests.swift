@@ -5,8 +5,8 @@ import Testing
 @testable import QwenFieldfareCore
 
 struct Qwen4HyperConnectionKernelTests {
-    static let shape = Qwen4HyperShape(hidden: 2048, streams: 4, lowrank: 256, epsilon: 1e-6)
-    static let downRows = 260
+    static let shape = Qwen4HyperShape(hidden: 2560, streams: 4, lowrank: 320, epsilon: 1e-6, groupSize: 32)
+    static let downRows = 324
 
     @Test func injectNormMatchesReference() throws {
         let fixture = try HyperFixture(seed: 7)
@@ -50,40 +50,53 @@ struct Qwen4HyperConnectionKernelTests {
 struct Qwen4QuantizedHost {
     let rows: Int
     let columns: Int
+    let groupSize: Int
+    let bits: Int
     let packed: [UInt8]
     let scales: [UInt16]
     let biases: [UInt16]
 
-    init(rows: Int, columns: Int, scale: Float, generator: inout Qwen4SeededGenerator) {
+    init(rows: Int, columns: Int, scale: Float, groupSize: Int, bits: Int = 4, generator: inout Qwen4SeededGenerator) {
         self.rows = rows
         self.columns = columns
-        packed = (0..<(rows * columns / 2)).map { _ in UInt8.random(in: 0...255, using: &generator) }
-        let groups = rows * columns / 64
+        self.groupSize = groupSize
+        self.bits = bits
+        packed = (0..<(rows * columns * bits / 8)).map { _ in UInt8.random(in: 0...255, using: &generator) }
+        let groups = rows * columns / groupSize
         scales = (0..<groups).map { _ in qwen4BFloat16(Float.random(in: 0.2...1, using: &generator) * scale) }
         biases = (0..<groups).map { _ in qwen4BFloat16(Float.random(in: -8...(-7), using: &generator) * scale) }
     }
 
-    init(rows: Int, columns: Int, packed: [UInt8], scales: [UInt16], biases: [UInt16]) {
+    init(rows: Int, columns: Int, groupSize: Int, bits: Int = 4, packed: [UInt8], scales: [UInt16], biases: [UInt16]) {
         self.rows = rows
         self.columns = columns
+        self.groupSize = groupSize
+        self.bits = bits
         self.packed = packed
         self.scales = scales
         self.biases = biases
     }
 
-    init(archive: Qwen4SafetensorsArchive, prefix: String) throws {
+    init(archive: Qwen4SafetensorsArchive, prefix: String, bits: Int = 4) throws {
         let info = try archive.info(prefix + ".weight")
+        self.bits = bits
         rows = info.shape.dropLast().reduce(1, *)
-        columns = info.shape.last! * 8
+        columns = info.shape.last! * 32 / bits
+        groupSize = columns / (try archive.info(prefix + ".scales")).shape.last!
         packed = Array(try archive.bytes(prefix + ".weight"))
         scales = qwen4Halfwords(try archive.bytes(prefix + ".scales"))
         biases = qwen4Halfwords(try archive.bytes(prefix + ".biases"))
     }
 
     func value(row: Int, column: Int) -> Float {
-        let byte = packed[(row * columns + column) / 2]
-        let q = Float(column % 2 == 0 ? byte & 0xF : byte >> 4)
-        let group = (row * columns + column) / 64
+        let q: Float
+        if bits == 8 {
+            q = Float(packed[row * columns + column])
+        } else {
+            let byte = packed[(row * columns + column) / 2]
+            q = Float(column % 2 == 0 ? byte & 0xF : byte >> 4)
+        }
+        let group = (row * columns + column) / groupSize
         return qwen4Float(fromBFloat16: scales[group]) * q + qwen4Float(fromBFloat16: biases[group])
     }
 
@@ -180,8 +193,10 @@ private final class HyperFixture {
         injectValues = (0..<shape.streams).map { _ in Float.random(in: 0...2, using: &generator) }
         let normBits = (0..<hyperCount).map { _ in qwen4BFloat16(Float.random(in: 0.5...1.5, using: &generator)) }
         let downHost = Qwen4QuantizedHost(
-            rows: Qwen4HyperConnectionKernelTests.downRows, columns: hyperCount, scale: 0.02, generator: &generator)
-        let upHost = Qwen4QuantizedHost(rows: hyperCount, columns: shape.lowrank, scale: 0.1, generator: &generator)
+            rows: Qwen4HyperConnectionKernelTests.downRows, columns: hyperCount, scale: 0.02, groupSize: shape.groupSize,
+            generator: &generator)
+        let upHost = Qwen4QuantizedHost(
+            rows: hyperCount, columns: shape.lowrank, scale: 0.1, groupSize: shape.groupSize, generator: &generator)
         reference = Qwen4HyperReference(
             shape: shape, norm: normBits.map(qwen4Float(fromBFloat16:)), down: downHost, up: upHost)
 
@@ -218,7 +233,7 @@ private final class HyperFixture {
             weight: Qwen4BufferSlice(try buffer(context, host.packed, label + ".weight")),
             scales: Qwen4BufferSlice(try buffer(context, host.scales, label + ".scales")),
             biases: Qwen4BufferSlice(try buffer(context, host.biases, label + ".biases")),
-            rows: host.rows, columns: host.columns)
+            rows: host.rows, columns: host.columns, groupSize: host.groupSize, bits: host.bits)
     }
 
     func begin() throws -> any MTL4CommandBuffer {

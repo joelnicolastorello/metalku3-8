@@ -12,7 +12,7 @@ struct Qwen4GemvParams {
     uint rows;
     uint cols;
     uint split;
-    uint padding;
+    uint group_size;
 };
 
 struct Qwen4UpMixParams {
@@ -20,6 +20,10 @@ struct Qwen4UpMixParams {
     uint streams;
     uint lowrank;
     uint write_inject;
+    uint group_size;
+    uint padding0;
+    uint padding1;
+    uint padding2;
 };
 
 constant uint qwen4_simd_width = 32;
@@ -33,25 +37,57 @@ inline float qwen4_sigmoid(float x) {
     return 1.0f / (1.0f + exp(-x));
 }
 
+template <typename Input>
 inline float qwen4_q4_row_dot(
     device const uchar* weight_row,
     device const bfloat* scale_row,
     device const bfloat* bias_row,
-    const thread float* x,
-    uint group,
+    Input input,
+    uint cols,
+    uint group_size,
     uint lane
 ) {
-    device const uchar* bytes = weight_row + group * 32u * 4u + lane * 4u;
-    const uint packed = uint(bytes[0]) | (uint(bytes[1]) << 8) | (uint(bytes[2]) << 16) | (uint(bytes[3]) << 24);
-    const uint g = group * 4u + (lane >> 3);
-    float dot = 0.0f;
-    float sum = 0.0f;
-    for (uint k = 0; k < 8u; ++k) {
-        const float q = float((packed >> (4u * k)) & 0xFu);
-        dot = fma(q, x[k], dot);
-        sum += x[k];
+    float acc = 0.0f;
+    for (uint element = lane * 8u; element < cols; element += 256u) {
+        device const uchar* bytes = weight_row + element / 2u;
+        const uint packed = uint(bytes[0]) | (uint(bytes[1]) << 8) | (uint(bytes[2]) << 16) | (uint(bytes[3]) << 24);
+        const uint g = element / group_size;
+        float dot = 0.0f;
+        float sum = 0.0f;
+        for (uint k = 0; k < 8u; ++k) {
+            const float x = input[element + k];
+            dot = fma(float((packed >> (4u * k)) & 0xFu), x, dot);
+            sum += x;
+        }
+        acc += fma(float(scale_row[g]), dot, float(bias_row[g]) * sum);
     }
-    return fma(float(scale_row[g]), dot, float(bias_row[g]) * sum);
+    return acc;
+}
+
+template <typename Input>
+inline float qwen4_q8_row_dot(
+    device const uchar* weight_row,
+    device const bfloat* scale_row,
+    device const bfloat* bias_row,
+    Input input,
+    uint cols,
+    uint group_size,
+    uint lane
+) {
+    float acc = 0.0f;
+    for (uint element = lane * 8u; element < cols; element += 256u) {
+        device const uchar* bytes = weight_row + element;
+        const uint g = element / group_size;
+        float dot = 0.0f;
+        float sum = 0.0f;
+        for (uint k = 0; k < 8u; ++k) {
+            const float x = input[element + k];
+            dot = fma(float(bytes[k]), x, dot);
+            sum += x;
+        }
+        acc += fma(float(scale_row[g]), dot, float(bias_row[g]) * sum);
+    }
+    return acc;
 }
 
 kernel void qwen4_inject_norm(
@@ -126,7 +162,7 @@ kernel void qwen4_q4_gemv(
     const uint part = simd_index % p.split;
     const uint first_row = (threadgroup_index * blocks + block) * qwen4_gemv_rows_per_simd;
     const uint span = p.cols / p.split;
-    const uint groups = p.cols / 64u;
+    const uint groups = p.cols / p.group_size;
     const uint row_bytes = p.cols / 2u;
     uint rows[qwen4_gemv_rows_per_simd];
     for (uint r = 0; r < qwen4_gemv_rows_per_simd; ++r) {
@@ -143,7 +179,7 @@ kernel void qwen4_q4_gemv(
             total += x[k];
         }
         const float sum = total.x + total.y + total.z + total.w;
-        const uint group = column / 64u;
+        const uint group = column / p.group_size;
         for (uint r = 0; r < qwen4_gemv_rows_per_simd; ++r) {
             const uint row = rows[r];
             const uint4 packed = *reinterpret_cast<device const uint4*>(weight + row * row_bytes + column / 2u);
@@ -197,7 +233,7 @@ kernel void qwen4_hc_up_mix(
     uint simd_index                         [[simdgroup_index_in_threadgroup]],
     uint lane                               [[thread_index_in_simdgroup]]
 ) {
-    threadgroup float lowrank[256];
+    threadgroup float lowrank[512];
     const float stream_scale = 1.0f / float(p.streams);
     for (uint i = tid; i < p.lowrank; i += threads) {
         lowrank[i] = qwen4_silu(down[i] * stream_scale);
@@ -211,22 +247,14 @@ kernel void qwen4_hc_up_mix(
     if (column >= p.hidden) {
         return;
     }
-    const uint groups = p.lowrank / 64u;
-    float x[8];
+    const uint groups = p.lowrank / p.group_size;
     float total = 0.0f;
     for (uint stream = 0; stream < p.streams; ++stream) {
         const uint row = stream * p.hidden + column;
         device const uchar* weight_row = weight + row * (p.lowrank / 2u);
         device const bfloat* scale_row = scales + row * groups;
         device const bfloat* bias_row = biases + row * groups;
-        float acc = 0.0f;
-        for (uint block = 0; block < groups / 4u; ++block) {
-            const uint element = (block * 128u + lane * 4u) * 2u;
-            for (uint k = 0; k < 8u; ++k) {
-                x[k] = lowrank[element + k];
-            }
-            acc += qwen4_q4_row_dot(weight_row, scale_row, bias_row, x, block, lane);
-        }
+        float acc = qwen4_q4_row_dot(weight_row, scale_row, bias_row, (threadgroup const float*)lowrank, p.lowrank, p.group_size, lane);
         acc = simd_sum(acc);
         total = fma(qwen4_sigmoid(acc), normed[row], total);
     }

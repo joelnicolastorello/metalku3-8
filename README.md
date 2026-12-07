@@ -1,52 +1,68 @@
-<h1 align="center">metalku4</h1>
+<h1 align="center">metalku3-8</h1>
 
-**Qwen4-35B-A3B on a 16 GB Mac, in Swift and Metal 4, streaming mixture-of-experts
-weights from the SSD.**
+**Qwen3.8-Flash-Next (111 GB, 512-expert mixture of experts) on a 16 GB fanless MacBook Air, in Swift and Metal 4, streaming expert weights from the SSD.**
 
-metalku4 is a fork of [QwenFieldfare](https://github.com/tanishqpatil/qwen-fieldfare)
-by Tanishq Patil, which is itself derived from
-[TurboFieldfare](https://github.com/drumih/turbo-fieldfare) by Andrey Mikhaylov.
-It adds a new runtime for Qwen 4 (`Qwen4-35B-A3B`, MLX 4-bit text checkpoint)
-written directly on the Metal 4 API. The Qwen 3.6 runtime and Mac app inherited
-from QwenFieldfare are still in the tree and documented further down.
-
-[![Model: Qwen4-35B-A3B](https://img.shields.io/badge/Model-Qwen4--35B--A3B-6f42c1)](https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit-text)
-[![Metal 4](https://img.shields.io/badge/Metal-4-5E5CE6)](https://developer.apple.com/metal/)
-[![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-2ea44f)](LICENSE)
+metalku3-8 is a fork of [metalku4](https://github.com/joelnicolastorello/metalku4), which is a fork of
+[QwenFieldfare](https://github.com/tanishqpatil/qwen-fieldfare) by Tanishq Patil, itself derived from
+[TurboFieldfare](https://github.com/drumih/turbo-fieldfare) by Andrey Mikhaylov. It adapts the Qwen 4 runtime to
+`mlx-community/Qwen3.8-Flash-Next-4bit` (architecture `qwen4_exp`). The Qwen 3.6 runtime and Mac app inherited from
+QwenFieldfare are still in the tree and untouched.
 
 > [!IMPORTANT]
-> Independent, experimental research project. It is not affiliated with,
-> sponsored by, or endorsed by the Qwen team, Alibaba, Apple, MLX, Hugging Face,
-> or the QwenFieldfare and TurboFieldfare authors.
+> Independent, experimental research project. It is not affiliated with, sponsored by, or endorsed by the Qwen team,
+> Alibaba, Apple, MLX, Hugging Face, or the QwenFieldfare and TurboFieldfare authors.
 
-## Qwen 4 runtime
+## Honest status
 
-### What it does
+- **It works, but it is slow: about 6 tokens per second** when decoding, and about 5.6 tok/s prefill, on a MacBook Air M5
+  with 16 GB. The model is 111 GB, so every token reads about 30 MB of experts from the SSD (10 experts per layer, 48 layers,
+  about 3 MB each). Almost all of the time goes to those reads and to GPU waits. A 16 GB machine is simply the wrong tool
+  for a model this size; this project shows it can run, not that it is pleasant.
+- **Correctness was checked on 1 and 2 layers only**, against mlx-vlm 0.8.4 on CPU (same top token, logit correlation
+  0.9999). A full 48-layer comparison was not possible: the reference does not fit in 16 GB. With all layers the output
+  is coherent Spanish and English, nothing more has been measured. No benchmark scores, no long-context testing.
+- **Context**: the sparse attention indexer is not implemented, so it is only exact up to 2,048 tokens.
+- **Sampling**: greedy only. **Interface**: command line (`Qwen4Generate`) only; the Mac app still runs Qwen 3.6.
+- **Only the 3.8 checkpoint loads now.** The runner was adapted, not generalised: the Qwen4-35B-A3B path from metalku4
+  is no longer wired to the runner (its supported-shape profile is still accepted by the config tests).
+- The code is a fork adapted in one session by an AI assistant with a human reviewing results, not a hand-audited engine.
+  Expect rough edges.
 
-- Runs `mlx-community/Qwen4-35B-A3B-4bit-text` (31.3 GB on disk) in about 5 GB
-  of memory. Dense weights stay resident; the 8 routed experts chosen for each
-  layer and token are read from the SSD into an LRU cache of expert slots.
-- Implements the Qwen 4 pieces that Qwen 3.6 does not have: 4-stream
-  hyper-connections, per-layer n-gram embeddings (PLE), gated full attention
-  with partial RoPE, a BF16 router, and the shared expert with its gate.
-- Uses the Metal 4 API throughout: `MTL4CommandQueue`, `MTL4Compiler`,
-  residency sets, argument tables, explicit barriers and shared events.
+### Things that cost hours (so you do not repeat them)
 
-### Status
+- RMS norm weights in this checkpoint are zero-centered: the effective weight is `1 + w`. Without it the output is
+  garbage that still looks like text.
+- Safetensors does not align tensors. A BF16 tensor at an odd file offset read zero-copy by the GPU returns NaN or garbage.
+  Always copy small tensors into an aligned buffer.
+- `block_inject_weight` is a separate quantized matrix per hyper-connection (it was fused into `down` in the 35B model).
+- Router and shared-expert gate are 8-bit with group size 64; everything else is 4-bit with group size 32.
+- The per-layer n-gram embedding table is split into 128 row shards over one global table.
 
-| | |
-| --- | --- |
-| Decode | 17.5 tok/s with 2,048 cache slots (5.2 GB footprint); 14.5 tok/s with 1,024 slots (3.3 GB). MacBook Air M5, 16 GB |
-| Prefill | Token by token, about 10 tok/s |
-| Correctness | Layer-by-layer agreement with the mlx-lm CPU reference, relative error around 1e-6; greedy argmax matches on 205 of 206 tokens (the difference is a router tie of 4e-6 between two experts) |
-| Context | Up to 4,096 tokens with full attention; past 2,048 this is an approximation because the sparse indexer is not implemented |
-| Sampling | Greedy only |
-| Interface | Command line (`Qwen4Generate`); the Mac app still runs Qwen 3.6 only |
+### Measured and rejected
 
-### Running Qwen 4
+Decode speed, 80 tokens, same prompt:
+
+| Expert cache slots | tok/s | Expert misses | GPU wait |
+| --- | --- | --- | --- |
+| 1,536 (default, 4.7 GB) | 5.98 | 18,767 | 8.5 s |
+| 2,048 | 5.71 | 16,129 | 12.6 s |
+| 2,560 | 4.21 | 14,287 | 30.2 s |
+
+More slots mean fewer SSD reads but a slower GPU, so the default stays at 1,536.
+
+**Packing each expert into one contiguous file: not worth it.** An SSD micro-benchmark (random experts, 10 threads,
+no OS cache) read 3 MB experts at 6.8 to 7.8 GB/s as the 9 scattered reads they are today, and at 10.5 to 14 GB/s as one
+contiguous read. That is a 1.5x to 1.8x faster read, which would move decode from about 6 to about 8 tok/s. The packed
+copy needs roughly 75 GB of extra disk and a full pass over the 111 GB to build, and the GPU wait is untouched. We did not
+build it. If you have a lot of free disk, it is the most promising speed-up left.
+
+Also tried and dropped in the Qwen 4 work this fork builds on: speculative prefetch of the next layer's experts (55 % hit
+rate and it slowed the GPU) and `F_NOCACHE` reads (the macOS file cache works as a free second-level expert cache).
+
+### Running it
 
 ```bash
-hf download mlx-community/Qwen4-35B-A3B-4bit-text --local-dir ~/models/Qwen4-35B-A3B-4bit-text
+hf download mlx-community/Qwen3.8-Flash-Next-4bit --local-dir ~/models/Qwen3.8-Flash-Next-4bit
 ```
 
 ```bash
@@ -57,25 +73,21 @@ swift build -c release --product Qwen4Generate
 .build/release/Qwen4Generate "Explain how a hash table handles collisions." 200
 ```
 
-The model is read from `~/models/Qwen4-35B-A3B-4bit-text`. `QWEN4_EXPERT_SLOTS`
-sets the cache size (each slot is 1.77 MB). `--dump <dir>` writes the hidden
-state after each layer and the logits, for comparison against a reference.
+`bajar-pesos.sh` is a resumable downloader for the weights. The model is read from `~/models/Qwen3.8-Flash-Next-4bit`.
+`QWEN4_EXPERT_SLOTS` sets the cache size (each slot is 3,072,000 bytes), `QWEN4_LAYERS=n` truncates the model for
+comparisons, `--effort` turns thinking on, and `--dump <dir>` writes per-layer hidden states and logits.
 
-### What limits speed
-
-- Expert reads from the SSD (about 5 GB/s on the test machine) and a GPU that
-  works in short bursts between those reads, so it rarely reaches full clock.
-- Measured and rejected: speculative prefetch of the next layer's experts (55 %
-  hit rate, and the concurrent reads slowed the GPU), and `F_NOCACHE` reads (the
-  macOS file cache works as a free second-level expert cache).
-- Next: packing each expert into one contiguous read, batched prefill, the
-  sparse attention indexer, temperature sampling and the Mac app.
+**Do not run this on a fanless machine for long.** The Air has no fan and throttles; keep generations short. Close
+other apps: the process uses about 5 GB plus the page cache.
 
 ### Tests
 
-`Scripts/test.sh` runs the suite. The Qwen 4 kernel tests compare each Metal
-kernel against a CPU reference; the ones that use real weights run only when
-the model is present in `~/models`.
+`Scripts/test.sh` runs the suite (55 and 17 tests). Kernel tests compare each Metal kernel against a CPU reference; the
+ones that need real weights run only when the model is in `~/models`.
+
+### Next, if anyone cares
+
+Batched prefill, the sparse indexer for long context, temperature sampling, the packed expert file above.
 
 ---
 

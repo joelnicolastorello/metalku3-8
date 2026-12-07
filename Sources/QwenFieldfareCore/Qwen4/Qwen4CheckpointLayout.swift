@@ -18,8 +18,8 @@ public enum Qwen4CheckpointLayout {
 
     static func layerTensorNames(layer: Int, configuration: Qwen4TextConfiguration) -> [String] {
         let prefix = "model.layers.\(layer)"
-        var names = hyperConnection(prefix + ".attn_hyper_connection")
-        names += hyperConnection(prefix + ".mlp_hyper_connection")
+        var names = hyperConnection(prefix + ".attn_hyper_connection", injects: true)
+        names += hyperConnection(prefix + ".mlp_hyper_connection", injects: true)
         names += moe(prefix + ".mlp")
         switch configuration.layerTypes[layer] {
         case .linearAttention:
@@ -28,7 +28,7 @@ public enum Qwen4CheckpointLayout {
             names += fullAttention(prefix + ".self_attn")
         }
         if configuration.pleLayerIndex(forLayer: layer) != nil {
-            names += ple(prefix + ".ple", heads: configuration.ngramHeads)
+            names += ple(prefix + ".ple", heads: configuration.ngramHeads, shards: configuration.splitNgramParts)
         }
         return names
     }
@@ -37,14 +37,15 @@ public enum Qwen4CheckpointLayout {
         quantizedParts.map { "\(prefix).\($0)" }
     }
 
-    static func hyperConnection(_ prefix: String) -> [String] {
+    static func hyperConnection(_ prefix: String, injects: Bool = false) -> [String] {
         [prefix + ".hc_norm.weight"]
             + quantized(prefix + ".input_mix_weight_down")
             + quantized(prefix + ".input_mix_weight_up")
+            + (injects ? quantized(prefix + ".block_inject_weight") : [])
     }
 
     static func moe(_ prefix: String) -> [String] {
-        var names = [prefix + ".gate.weight"]
+        var names = quantized(prefix + ".gate")
         for projection in ["gate_proj", "up_proj", "down_proj"] {
             names += quantized("\(prefix).shared_expert.\(projection)")
             names += quantized("\(prefix).switch_mlp.\(projection)")
@@ -69,12 +70,17 @@ public enum Qwen4CheckpointLayout {
         return names
     }
 
-    static func ple(_ prefix: String, heads: Int) -> [String] {
+    static func ple(_ prefix: String, heads: Int, shards: Int) -> [String] {
         var names = ["conv1d.weight", "norm_conv.weight", "norm_key.weight", "norm_query.weight"]
             .map { "\(prefix).\($0)" }
+        if shards > 0 {
+            names += ["layer_multipliers", "ngram_heads_offsets", "ngram_heads_vocab_sizes"]
+                .map { "\(prefix).ple_embedding.\($0)" }
+        }
         names += quantized(prefix + ".key_proj") + quantized(prefix + ".value_proj")
-        for head in 0..<heads {
-            names += quantized("\(prefix).ple_embedding.ngram_embedding.\(head)")
+        let tables = shards > 0 ? (0..<shards).map { "shards.\($0)" } : (0..<heads).map { "\($0)" }
+        for table in tables {
+            names += quantized("\(prefix).ple_embedding.ngram_embedding.\(table)")
         }
         return names
     }

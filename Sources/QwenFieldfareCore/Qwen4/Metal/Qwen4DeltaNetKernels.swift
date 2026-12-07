@@ -7,8 +7,10 @@ public struct Qwen4DeltaNetShape: Sendable {
     public let valueHeads: Int
     public let headDim: Int
     public let epsilon: Float
+    public let groupSize: Int
 
-    public init(hidden: Int, keyHeads: Int, valueHeads: Int, headDim: Int, epsilon: Float) {
+    public init(hidden: Int, keyHeads: Int, valueHeads: Int, headDim: Int, epsilon: Float, groupSize: Int) {
+        self.groupSize = groupSize
         self.hidden = hidden
         self.keyHeads = keyHeads
         self.valueHeads = valueHeads
@@ -20,7 +22,7 @@ public struct Qwen4DeltaNetShape: Sendable {
         self.init(
             hidden: configuration.hiddenSize, keyHeads: configuration.linearNumKeyHeads,
             valueHeads: configuration.linearNumValueHeads, headDim: configuration.linearValueHeadDim,
-            epsilon: Float(configuration.rmsNormEps))
+            epsilon: Float(configuration.rmsNormEps), groupSize: configuration.groupSize)
     }
 
     public var keyDim: Int { keyHeads * headDim }
@@ -31,10 +33,10 @@ public struct Qwen4DeltaNetShape: Sendable {
 
     var gemvShapes: Set<Qwen4GemvShape> {
         [
-            Qwen4GemvShape(rows: convChannels, columns: hidden),
-            Qwen4GemvShape(rows: valueDim, columns: hidden),
-            Qwen4GemvShape(rows: valueHeads, columns: hidden),
-            Qwen4GemvShape(rows: hidden, columns: valueDim),
+            Qwen4GemvShape(rows: convChannels, columns: hidden, groupSize: groupSize),
+            Qwen4GemvShape(rows: valueDim, columns: hidden, groupSize: groupSize),
+            Qwen4GemvShape(rows: valueHeads, columns: hidden, groupSize: groupSize),
+            Qwen4GemvShape(rows: hidden, columns: valueDim, groupSize: groupSize),
         ]
     }
 }

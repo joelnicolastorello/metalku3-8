@@ -5,14 +5,16 @@ struct Qwen4RouterParams {
     uint experts;
     uint cols;
     uint top_k;
-    uint padding;
+    uint group_size;
 };
 
 kernel void qwen4_router_logits(
-    device const bfloat* weight             [[buffer(0)]],
-    device const float* input               [[buffer(1)]],
-    device float* logits                    [[buffer(2)]],
-    constant Qwen4RouterParams& p           [[buffer(3)]],
+    device const uchar* weight              [[buffer(0)]],
+    device const bfloat* scales             [[buffer(1)]],
+    device const bfloat* biases             [[buffer(2)]],
+    device const float* input               [[buffer(3)]],
+    device float* logits                    [[buffer(4)]],
+    constant Qwen4RouterParams& p           [[buffer(5)]],
     uint threadgroup_index                  [[threadgroup_position_in_grid]],
     uint simd_index                         [[simdgroup_index_in_threadgroup]],
     uint simdgroups                         [[simdgroups_per_threadgroup]],
@@ -22,13 +24,9 @@ kernel void qwen4_router_logits(
     if (row >= p.experts) {
         return;
     }
-    device const bfloat4* weight_row = reinterpret_cast<device const bfloat4*>(weight + row * p.cols);
-    device const float4* input4 = reinterpret_cast<device const float4*>(input);
-    float acc = 0.0f;
-    for (uint i = lane; i < p.cols / 4u; i += 32u) {
-        acc += dot(float4(weight_row[i]), input4[i]);
-    }
-    acc = simd_sum(acc);
+    const uint groups = p.cols / p.group_size;
+    const float acc = simd_sum(qwen4_q8_row_dot(
+        weight + row * p.cols, scales + row * groups, biases + row * groups, input, p.cols, p.group_size, lane));
     if (lane == 0) {
         logits[row] = acc;
     }

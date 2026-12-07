@@ -22,8 +22,8 @@ struct Qwen4AttentionReference {
         k = try Qwen4QuantizedHost(archive: archive, prefix: prefix + ".k_proj")
         v = try Qwen4QuantizedHost(archive: archive, prefix: prefix + ".v_proj")
         o = try Qwen4QuantizedHost(archive: archive, prefix: prefix + ".o_proj")
-        qNorm = qwen4Halfwords(try archive.bytes(prefix + ".q_norm.weight")).map(qwen4Float(fromBFloat16:))
-        kNorm = qwen4Halfwords(try archive.bytes(prefix + ".k_norm.weight")).map(qwen4Float(fromBFloat16:))
+        qNorm = qwen4Halfwords(try archive.bytes(prefix + ".q_norm.weight")).map { qwen4CenteredNorm($0) }
+        kNorm = qwen4Halfwords(try archive.bytes(prefix + ".k_norm.weight")).map { qwen4CenteredNorm($0) }
         keys = Array(repeating: [], count: shape.kvHeads)
         values = Array(repeating: [], count: shape.kvHeads)
     }

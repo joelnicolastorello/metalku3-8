@@ -17,11 +17,20 @@ public struct Qwen4QuantAddresses: Equatable, Sendable {
     }
 }
 
-public struct Qwen4ExpertAddresses: Equatable, Sendable {
-    public static let slotByteLength = 1_769_472
-    static let projectionWeightBytes = 524_288
-    static let projectionGroupBytes = 32_768
+public struct Qwen4ExpertLayout: Equatable, Sendable {
+    public let weightBytes: Int
+    public let groupBytes: Int
 
+    public init(hidden: Int, intermediate: Int, groupSize: Int) {
+        weightBytes = intermediate * hidden / 2
+        groupBytes = intermediate * (hidden / groupSize) * 2
+    }
+
+    public var projectionBytes: Int { weightBytes + 2 * groupBytes }
+    public var slotByteLength: Int { 3 * projectionBytes }
+}
+
+public struct Qwen4ExpertAddresses: Equatable, Sendable {
     public let gate: Qwen4QuantAddresses
     public let up: Qwen4QuantAddresses
     public let down: Qwen4QuantAddresses
@@ -32,12 +41,12 @@ public struct Qwen4ExpertAddresses: Equatable, Sendable {
         self.down = down
     }
 
-    public init(slotAddress: MTLGPUAddress) {
+    public init(slotAddress: MTLGPUAddress, layout: Qwen4ExpertLayout) {
         func projection(_ index: Int) -> Qwen4QuantAddresses {
-            let base = slotAddress + UInt64(index * (Self.projectionWeightBytes + 2 * Self.projectionGroupBytes))
+            let base = slotAddress + UInt64(index * layout.projectionBytes)
             return Qwen4QuantAddresses(
-                weight: base, scales: base + UInt64(Self.projectionWeightBytes),
-                biases: base + UInt64(Self.projectionWeightBytes + Self.projectionGroupBytes))
+                weight: base, scales: base + UInt64(layout.weightBytes),
+                biases: base + UInt64(layout.weightBytes + layout.groupBytes))
         }
         self.init(gate: projection(0), up: projection(1), down: projection(2))
     }
@@ -45,7 +54,7 @@ public struct Qwen4ExpertAddresses: Equatable, Sendable {
     public init(stacked gate: Qwen4QuantizedMatrix, up: Qwen4QuantizedMatrix, down: Qwen4QuantizedMatrix, expert: Int, experts: Int) {
         func select(_ matrix: Qwen4QuantizedMatrix) -> Qwen4QuantAddresses {
             let rows = UInt64(matrix.rows / experts * expert)
-            let groups = UInt64(matrix.columns / 64)
+            let groups = UInt64(matrix.columns / matrix.groupSize)
             return Qwen4QuantAddresses(
                 weight: matrix.weight.address + rows * UInt64(matrix.columns / 2),
                 scales: matrix.scales.address + rows * groups * 2,
@@ -120,16 +129,19 @@ public final class Qwen4MoeKernels {
     let constants: any MTLBuffer
     let table: any MTL4ArgumentTable
 
-    public init(context: Qwen4MetalContext, hidden: Int, intermediate: Int, routed: Int) throws {
-        precondition(hidden % 256 == 0 && intermediate % 256 == 0, "q4 rows are read 256 values per block")
+    public init(
+        context: Qwen4MetalContext, hidden: Int, intermediate: Int, routed: Int, groupSize: Int, gateGroupSize: Int
+    ) throws {
+        precondition(hidden % 8 == 0 && intermediate % 8 == 0, "q4 rows are read 8 values per lane")
+        precondition(hidden % groupSize == 0 && intermediate % groupSize == 0, "rows must hold whole groups")
         gateUp = try context.pipeline("qwen4_moe_gate_up")
         downCombine = try context.pipeline("qwen4_moe_down_combine")
         self.hidden = hidden
         self.intermediate = intermediate
         self.routed = routed
-        constants = try context.makeResidentBuffer(length: 16, label: "qwen4.moe.constants")
+        constants = try context.makeResidentBuffer(length: 32, label: "qwen4.moe.constants")
         table = try context.makeArgumentTable(bindings: 6)
-        let words = [UInt32(hidden), UInt32(intermediate), UInt32(routed), 0]
+        let words = [UInt32(hidden), UInt32(intermediate), UInt32(routed), UInt32(groupSize), UInt32(gateGroupSize), 0, 0, 0]
         words.withUnsafeBytes { constants.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
     }
 

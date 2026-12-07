@@ -4,10 +4,12 @@ import Metal
 public struct Qwen4GemvShape: Hashable, Sendable {
     public let rows: Int
     public let columns: Int
+    public let groupSize: Int
 
-    public init(rows: Int, columns: Int) {
+    public init(rows: Int, columns: Int, groupSize: Int) {
         self.rows = rows
         self.columns = columns
+        self.groupSize = groupSize
     }
 }
 
@@ -28,8 +30,8 @@ public final class Qwen4GemvKernel {
         let constants = try context.makeResidentBuffer(length: ordered.count * Self.shapeBytes, label: "qwen4.gemv.shapes")
         var offsets: [Qwen4GemvShape: Int] = [:]
         for (index, shape) in ordered.enumerated() {
-            precondition(shape.columns % 1024 == 0, "the wide q4 GEMV reads 1024 columns per simdgroup step")
-            let words = [UInt32(shape.rows), UInt32(shape.columns), UInt32(Self.split(shape)), 0]
+            precondition(shape.columns % 32 == 0 && shape.groupSize >= 32, "the q4 GEMV reads 32 columns per lane")
+            let words = [UInt32(shape.rows), UInt32(shape.columns), UInt32(Self.split(shape)), UInt32(shape.groupSize)]
             words.withUnsafeBytes {
                 constants.contents().advanced(by: index * Self.shapeBytes).copyMemory(from: $0.baseAddress!, byteCount: $0.count)
             }
@@ -42,7 +44,11 @@ public final class Qwen4GemvKernel {
 
     static func split(_ shape: Qwen4GemvShape) -> Int {
         let wanted = shape.rows < 1024 ? 8 : (shape.rows < 4096 ? 2 : 1)
-        return min(wanted, shape.columns / 1024)
+        var split = max(1, min(wanted, shape.columns / 1024))
+        while split > 1 && (shape.columns % split != 0 || shape.columns / split % 32 != 0) {
+            split /= 2
+        }
+        return split
     }
 
     static func threadgroups(_ shape: Qwen4GemvShape) -> Int {
@@ -54,7 +60,7 @@ public final class Qwen4GemvKernel {
         encoder: any MTL4ComputeCommandEncoder, matrix: Qwen4QuantizedMatrix, input: Qwen4BufferSlice,
         output: Qwen4BufferSlice
     ) {
-        guard let offset = offsets[Qwen4GemvShape(rows: matrix.rows, columns: matrix.columns)] else {
+        guard let offset = offsets[Qwen4GemvShape(rows: matrix.rows, columns: matrix.columns, groupSize: matrix.groupSize)] else {
             preconditionFailure("GEMV shape \(matrix.rows)x\(matrix.columns) was not registered")
         }
         encoder.setComputePipelineState(pipeline)
@@ -67,7 +73,7 @@ public final class Qwen4GemvKernel {
         encoder.setArgumentTable(table)
         encoder.dispatchThreadgroups(
             threadgroupsPerGrid: MTLSize(
-                width: Self.threadgroups(Qwen4GemvShape(rows: matrix.rows, columns: matrix.columns)), height: 1, depth: 1),
+                width: Self.threadgroups(Qwen4GemvShape(rows: matrix.rows, columns: matrix.columns, groupSize: matrix.groupSize)), height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: Self.threadsPerThreadgroup, height: 1, depth: 1))
     }
 }

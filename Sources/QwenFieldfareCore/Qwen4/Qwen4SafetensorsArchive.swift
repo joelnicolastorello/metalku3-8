@@ -125,7 +125,8 @@ public final class Qwen4SafetensorsArchive {
         var tensors: [String: Qwen4TensorInfo] = [:]
         for (shardIndex, shardName) in shardNames.enumerated() {
             let shard = try MappedShard(path: modelDirectory.appendingPathComponent(shardName).path)
-            for (name, entry) in try Self.header(of: shard) {
+            for (rawName, entry) in try Self.header(of: shard) {
+                guard let name = Self.textName(rawName) else { continue }
                 tensors[name] = Qwen4TensorInfo(
                     name: name, dtype: entry.dtype, shape: entry.shape, shard: shardIndex,
                     fileOffset: entry.dataOffsets[0], byteCount: entry.dataOffsets[1] - entry.dataOffsets[0])
@@ -134,6 +135,12 @@ public final class Qwen4SafetensorsArchive {
         }
         self.shards = shards
         self.tensors = tensors
+    }
+
+    static func textName(_ name: String) -> String? {
+        let prefix = "language_model."
+        if name.hasPrefix(prefix) { return String(name.dropFirst(prefix.count)) }
+        return name.hasPrefix("vision_tower.") ? nil : name
     }
 
     static func header(of shard: MappedShard) throws -> [String: RawEntry] {
@@ -178,24 +185,19 @@ public final class Qwen4SafetensorsArchive {
     }
 
     public func slice(_ name: String, dtype: String, context: Qwen4MetalContext) throws -> Qwen4BufferSlice {
-        let info = try info(name)
-        guard info.dtype == dtype else {
-            throw Qwen4ArchiveError.unexpectedType(tensor: name, expected: dtype, found: info.dtype)
+        try alignedCopy(name, dtype: dtype, context: context)
+    }
+
+    public func centeredNorm(_ name: String, context: Qwen4MetalContext) throws -> Qwen4BufferSlice {
+        let source = try slice(name, dtype: "BF16", context: context)
+        let count = try info(name).byteCount / 2
+        let words = (source.buffer.contents() + source.offset).bindMemory(to: UInt16.self, capacity: count)
+        for index in 0..<count {
+            let value = Float(bitPattern: UInt32(words[index]) << 16) + 1
+            let bits = value.bitPattern
+            words[index] = UInt16(truncatingIfNeeded: (bits &+ 0x7FFF &+ ((bits >> 16) & 1)) >> 16)
         }
-        let page = Int(getpagesize())
-        let start = info.fileOffset / page * page
-        let end = min((info.fileOffset + info.byteCount + page - 1) / page * page, shards[info.shard].length)
-        let pointer = shards[info.shard].base + start
-        guard
-            let buffer = context.device.makeBuffer(
-                bytesNoCopy: pointer, length: (end - start + page - 1) / page * page, options: .storageModeShared,
-                deallocator: nil)
-        else {
-            throw Qwen4ArchiveError.bufferUnavailable(name)
-        }
-        buffer.label = name
-        context.residency.addAllocation(buffer)
-        return Qwen4BufferSlice(buffer, offset: info.fileOffset - start)
+        return source
     }
 
     public func alignedCopy(_ name: String, dtype: String, context: Qwen4MetalContext) throws -> Qwen4BufferSlice {
@@ -208,12 +210,41 @@ public final class Qwen4SafetensorsArchive {
         return Qwen4BufferSlice(buffer)
     }
 
-    public func quantized(_ prefix: String, context: Qwen4MetalContext) throws -> Qwen4QuantizedMatrix {
+    public func quantizedConcatenated(_ prefixes: [String], context: Qwen4MetalContext) throws -> Qwen4QuantizedMatrix {
+        let weights = try prefixes.map { try info($0 + ".weight") }
+        let scales = try prefixes.map { try info($0 + ".scales") }
+        let columns = weights[0].shape.last! * 8
+        let groups = scales[0].shape.last!
+        for index in prefixes.indices
+        where weights[index].shape.last! * 8 != columns || scales[index].shape.last! != groups {
+            throw Qwen4ArchiveError.unexpectedType(tensor: prefixes[index], expected: "\(columns) columns", found: "mismatch")
+        }
+        func joined(_ suffix: String, _ infos: [Qwen4TensorInfo]) throws -> Qwen4BufferSlice {
+            let buffer = try context.makeResidentBuffer(length: infos.reduce(0) { $0 + $1.byteCount }, label: prefixes[0] + suffix)
+            var cursor = 0
+            for (index, info) in infos.enumerated() {
+                try location(prefixes[index] + suffix).read(
+                    byteOffset: 0, count: info.byteCount, into: UInt(bitPattern: buffer.contents()) + UInt(cursor))
+                cursor += info.byteCount
+            }
+            return Qwen4BufferSlice(buffer)
+        }
+        return Qwen4QuantizedMatrix(
+            weight: try joined(".weight", weights), scales: try joined(".scales", scales),
+            biases: try joined(".biases", try prefixes.map { try info($0 + ".biases") }),
+            rows: weights.reduce(0) { $0 + $1.shape.dropLast().reduce(1, *) }, columns: columns,
+            groupSize: columns / groups)
+    }
+
+    public func quantized(_ prefix: String, bits: Int = 4, context: Qwen4MetalContext) throws -> Qwen4QuantizedMatrix {
         let weight = try info(prefix + ".weight")
+        let scales = try info(prefix + ".scales")
+        let columns = weight.shape.last! * 32 / bits
         return Qwen4QuantizedMatrix(
             weight: try alignedCopy(prefix + ".weight", dtype: "U32", context: context),
             scales: try slice(prefix + ".scales", dtype: "BF16", context: context),
             biases: try slice(prefix + ".biases", dtype: "BF16", context: context),
-            rows: weight.shape.dropLast().reduce(1, *), columns: weight.shape.last! * 8)
+            rows: weight.shape.dropLast().reduce(1, *), columns: columns, groupSize: columns / scales.shape.last!,
+            bits: bits)
     }
 }

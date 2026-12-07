@@ -64,6 +64,11 @@ func qwen4BFloat16(_ value: Float) -> UInt16 {
     UInt16(truncatingIfNeeded: value.bitPattern >> 16)
 }
 
+func qwen4CenteredNorm(_ bits: UInt16) -> Float {
+    let bits32 = (Float(bitPattern: UInt32(bits) << 16) + 1).bitPattern
+    return Float(bitPattern: UInt32(UInt16(truncatingIfNeeded: (bits32 &+ 0x7FFF &+ ((bits32 >> 16) & 1)) >> 16)) << 16)
+}
+
 func qwen4Float(fromBFloat16 bits: UInt16) -> Float {
     Float(bitPattern: UInt32(bits) << 16)
 }
@@ -83,7 +88,7 @@ func qwen4Halfwords(_ raw: UnsafeRawBufferPointer) -> [UInt16] {
 
 enum Qwen4LocalModel {
     static let directory = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("models/Qwen4-35B-A3B-4bit-text")
+        .appendingPathComponent("models/Qwen3.8-Flash-Next-4bit")
 
     static var isAvailable: Bool {
         FileManager.default.fileExists(atPath: directory.appendingPathComponent("model.safetensors.index.json").path)

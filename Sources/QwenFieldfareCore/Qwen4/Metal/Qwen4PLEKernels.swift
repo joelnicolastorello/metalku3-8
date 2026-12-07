@@ -10,39 +10,85 @@ public struct Qwen4PLEWeights {
     public let conv: Qwen4BufferSlice
     let tables: [(weight: UnsafeRawBufferPointer, scales: UnsafeRawBufferPointer, biases: UnsafeRawBufferPointer)]
     let tableColumns: Int
+    let groupSize: Int
+    let shardStarts: [Int]
+    let headOffsets: [Int]
 
-    public init(archive: Qwen4SafetensorsArchive, layer: Int, heads: Int, context: Qwen4MetalContext) throws {
+    public init(
+        archive: Qwen4SafetensorsArchive, layer: Int, configuration: Qwen4TextConfiguration, headVocabSizes: [Int64],
+        context: Qwen4MetalContext
+    ) throws {
         let prefix = "model.layers.\(layer).ple"
         keyProjection = try archive.quantized(prefix + ".key_proj", context: context)
         valueProjection = try archive.quantized(prefix + ".value_proj", context: context)
-        normKey = try archive.slice(prefix + ".norm_key.weight", dtype: "BF16", context: context)
-        normQuery = try archive.slice(prefix + ".norm_query.weight", dtype: "BF16", context: context)
-        normConv = try archive.slice(prefix + ".norm_conv.weight", dtype: "BF16", context: context)
+        normKey = try archive.centeredNorm(prefix + ".norm_key.weight", context: context)
+        normQuery = try archive.centeredNorm(prefix + ".norm_query.weight", context: context)
+        normConv = try archive.centeredNorm(prefix + ".norm_conv.weight", context: context)
         conv = try archive.slice(prefix + ".conv1d.weight", dtype: "BF16", context: context)
-        tables = try (0..<heads).map { head in
-            let table = prefix + ".ple_embedding.ngram_embedding.\(head)"
+        let shards = configuration.splitNgramParts
+        let names =
+            shards > 0
+            ? (0..<shards).map { "shards.\($0)" } : (0..<configuration.ngramHeads).map { "\($0)" }
+        tables = try names.map { name in
+            let table = prefix + ".ple_embedding.ngram_embedding.\(name)"
             return (
                 try archive.bytes(table + ".weight"), try archive.bytes(table + ".scales"),
                 try archive.bytes(table + ".biases")
             )
         }
-        tableColumns = try archive.info(prefix + ".ple_embedding.ngram_embedding.0.weight").shape[1] * 8
+        let first = try archive.info(prefix + ".ple_embedding.ngram_embedding.\(names[0]).weight")
+        let scales = try archive.info(prefix + ".ple_embedding.ngram_embedding.\(names[0]).scales")
+        tableColumns = first.shape[1] * 8
+        groupSize = tableColumns / scales.shape[1]
+        var offsets: [Int] = []
+        var running = 0
+        for size in headVocabSizes {
+            offsets.append(running)
+            running += Int(size)
+        }
+        headOffsets = offsets
+        if shards > 0 {
+            let divisor = configuration.makeNgramVocabSizeDivisibleBy
+            let total = (running + divisor - 1) / divisor * divisor
+            let base = total / shards
+            let remainder = total % shards
+            var starts = [0]
+            for index in 0..<shards {
+                starts.append(starts[index] + base + (index < remainder ? 1 : 0))
+            }
+            shardStarts = starts
+        } else {
+            shardStarts = []
+        }
+    }
+
+    func locate(head: Int, row: Int) -> (table: Int, row: Int) {
+        guard !shardStarts.isEmpty else { return (head, row) }
+        let global = headOffsets[head] + row
+        var low = 0
+        var high = shardStarts.count - 2
+        while low < high {
+            let middle = (low + high + 1) / 2
+            if shardStarts[middle] <= global { low = middle } else { high = middle - 1 }
+        }
+        return (low, global - shardStarts[low])
     }
 
     public func gather(rows: [Int64], into destination: UnsafeMutablePointer<Float>) {
         let columns = tableColumns
-        let groups = columns / 64
+        let groups = columns / groupSize
         for (head, row) in rows.enumerated() {
-            let table = tables[head]
-            let rowIndex = Int(row)
+            let location = locate(head: head, row: Int(row))
+            let table = tables[location.table]
+            let rowIndex = location.row
             let packed = table.weight.baseAddress! + rowIndex * columns / 2
             for group in 0..<groups {
                 let scaleBits = table.scales.loadUnaligned(fromByteOffset: (rowIndex * groups + group) * 2, as: UInt16.self)
                 let biasBits = table.biases.loadUnaligned(fromByteOffset: (rowIndex * groups + group) * 2, as: UInt16.self)
                 let scale = Float(bitPattern: UInt32(scaleBits) << 16)
                 let bias = Float(bitPattern: UInt32(biasBits) << 16)
-                for j in 0..<64 {
-                    let column = group * 64 + j
+                for j in 0..<groupSize {
+                    let column = group * groupSize + j
                     let byte = packed.load(fromByteOffset: column / 2, as: UInt8.self)
                     let q = column % 2 == 0 ? byte & 0xF : byte >> 4
                     destination[head * columns + column] = scale * Float(q) + bias
@@ -103,8 +149,8 @@ public final class Qwen4PLEKernels {
         gemv = try Qwen4GemvKernel(
             context: context,
             shapes: [
-                Qwen4GemvShape(rows: hidden * streams, columns: configuration.pleEmbedDim),
-                Qwen4GemvShape(rows: hidden, columns: configuration.pleEmbedDim),
+                Qwen4GemvShape(rows: hidden * streams, columns: configuration.pleEmbedDim, groupSize: configuration.groupSize),
+                Qwen4GemvShape(rows: hidden, columns: configuration.pleEmbedDim, groupSize: configuration.groupSize),
             ])
         gatePipeline = try context.pipeline("qwen4_ple_gate")
         convPipeline = try context.pipeline("qwen4_ple_conv_add")

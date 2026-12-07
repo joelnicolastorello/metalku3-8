@@ -6,8 +6,8 @@ import Testing
     @Test func decodesPublishedCheckpointConfiguration() throws {
         let configuration = try Qwen4Fixtures.configuration()
         let text = configuration.text
-        #expect(text.numHiddenLayers == 40)
-        #expect(text.hyperHiddenSize == 8192)
+        #expect(text.numHiddenLayers == 48)
+        #expect(text.hyperHiddenSize == 10240)
         #expect(text.ngramHeads == 16)
         #expect(text.rotaryDim == 64)
         #expect(text.ropeTheta == 10_000_000)
@@ -17,7 +17,7 @@ import Testing
         #expect(text.pleLayerIndex(forLayer: 2) == nil)
         #expect(text.layerTypes[3] == .fullAttention)
         #expect(text.layerTypes[4] == .linearAttention)
-        #expect(configuration.quantization == Qwen4Quantization(groupSize: 64, bits: 4, mode: "affine"))
+        #expect(configuration.quantization == Qwen4Quantization(groupSize: 32, bits: 4, mode: "affine"))
     }
 
     @Test func rejectsUnsupportedHyperConnectionCount() throws {

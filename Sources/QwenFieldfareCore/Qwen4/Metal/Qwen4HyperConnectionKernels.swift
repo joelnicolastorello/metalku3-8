@@ -21,9 +21,16 @@ public struct Qwen4QuantizedMatrix {
     public let biases: Qwen4BufferSlice
     public let rows: Int
     public let columns: Int
+    public let groupSize: Int
+    public let bits: Int
 
-    public init(weight: Qwen4BufferSlice, scales: Qwen4BufferSlice, biases: Qwen4BufferSlice, rows: Int, columns: Int) {
-        precondition(columns % 256 == 0, "q4 GEMV needs a multiple of 256 columns")
+    public init(
+        weight: Qwen4BufferSlice, scales: Qwen4BufferSlice, biases: Qwen4BufferSlice, rows: Int, columns: Int,
+        groupSize: Int, bits: Int = 4
+    ) {
+        precondition(columns % 32 == 0 && columns % groupSize == 0, "quantized rows need whole groups of at least 32 columns")
+        self.groupSize = groupSize
+        self.bits = bits
         self.weight = weight
         self.scales = scales
         self.biases = biases
@@ -68,8 +75,10 @@ public struct Qwen4HyperShape: Sendable {
     public let streams: Int
     public let lowrank: Int
     public let epsilon: Float
+    public let groupSize: Int
 
-    public init(hidden: Int, streams: Int, lowrank: Int, epsilon: Float) {
+    public init(hidden: Int, streams: Int, lowrank: Int, epsilon: Float, groupSize: Int) {
+        self.groupSize = groupSize
         self.hidden = hidden
         self.streams = streams
         self.lowrank = lowrank
@@ -79,7 +88,8 @@ public struct Qwen4HyperShape: Sendable {
     public init(configuration: Qwen4TextConfiguration) {
         self.init(
             hidden: configuration.hiddenSize, streams: configuration.hcCount,
-            lowrank: configuration.hcLowrank, epsilon: Float(configuration.rmsNormEps))
+            lowrank: configuration.hcLowrank, epsilon: Float(configuration.rmsNormEps),
+            groupSize: configuration.groupSize)
     }
 }
 
@@ -99,14 +109,14 @@ public final class Qwen4HyperConnectionKernels {
     static let normOffset = 16
     static let downGemvOffset = 32
     static let upMixInjectOffset = 48
-    static let upMixFinalOffset = 64
+    static let upMixFinalOffset = 80
 
     public init(context: Qwen4MetalContext, shape: Qwen4HyperShape, downRows: Int) throws {
         injectNorm = try context.pipeline("qwen4_inject_norm")
         gemv = try context.pipeline("qwen4_q4_gemv")
         upMix = try context.pipeline("qwen4_hc_up_mix")
         self.shape = shape
-        constants = try context.makeResidentBuffer(length: 80, label: "qwen4.hyper.constants")
+        constants = try context.makeResidentBuffer(length: 112, label: "qwen4.hyper.constants")
         table = try context.makeArgumentTable(bindings: Self.bindings)
         Self.writeConstants(into: constants, shape: shape, downRows: downRows)
     }
@@ -120,9 +130,9 @@ public final class Qwen4HyperConnectionKernels {
         let words: [(Int, [UInt32])] = [
             (injectOffset, [hidden, streams, 1, eps]),
             (normOffset, [hidden, streams, 0, eps]),
-            (downGemvOffset, [UInt32(downRows), hidden * streams, UInt32(Qwen4GemvKernel.split(Qwen4GemvShape(rows: downRows, columns: shape.hidden * shape.streams))), 0]),
-            (upMixInjectOffset, [hidden, streams, lowrank, 1]),
-            (upMixFinalOffset, [hidden, streams, lowrank, 0]),
+            (downGemvOffset, [UInt32(downRows), hidden * streams, UInt32(Qwen4GemvKernel.split(Qwen4GemvShape(rows: downRows, columns: shape.hidden * shape.streams, groupSize: shape.groupSize))), UInt32(shape.groupSize)]),
+            (upMixInjectOffset, [hidden, streams, lowrank, 1, UInt32(shape.groupSize), 0, 0, 0]),
+            (upMixFinalOffset, [hidden, streams, lowrank, 0, UInt32(shape.groupSize), 0, 0, 0]),
         ]
         for (offset, values) in words {
             values.withUnsafeBytes { base.advanced(by: offset).copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
@@ -159,7 +169,7 @@ public final class Qwen4HyperConnectionKernels {
         table.setAddress(buffers.down.address, index: 4)
         table.setAddress(constants.gpuAddress + UInt64(Self.downGemvOffset), index: 5)
         encoder.setArgumentTable(table)
-        let downGroups = Qwen4GemvKernel.threadgroups(Qwen4GemvShape(rows: weights.down.rows, columns: weights.down.columns))
+        let downGroups = Qwen4GemvKernel.threadgroups(Qwen4GemvShape(rows: weights.down.rows, columns: weights.down.columns, groupSize: weights.down.groupSize))
         encoder.dispatchThreadgroups(
             threadgroupsPerGrid: MTLSize(width: downGroups, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: Self.threadsPerThreadgroup, height: 1, depth: 1))

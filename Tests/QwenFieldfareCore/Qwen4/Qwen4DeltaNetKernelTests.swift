@@ -96,17 +96,19 @@ struct Qwen4DeltaNetReference {
 
 @Suite(.enabled(if: Qwen4LocalModel.isAvailable))
 struct Qwen4DeltaNetKernelTests {
+    static let layer = ProcessInfo.processInfo.environment["QWEN4_TEST_LAYER"].flatMap(Int.init) ?? 0
+
     @Test func deltaNetMatchesReferenceOverTwoTokensOnLayerZero() throws {
         let configuration = try Qwen4ModelConfiguration.load(modelDirectory: Qwen4LocalModel.directory.path)
         let shape = Qwen4DeltaNetShape(configuration: configuration.text)
         let archive = try Qwen4SafetensorsArchive(modelDirectory: Qwen4LocalModel.directory)
         let harness = try Qwen4GPUHarness()
         let kernels = try Qwen4DeltaNetKernels(context: harness.context, shape: shape)
-        let weights = try Qwen4DeltaNetWeights(archive: archive, layer: 0, context: harness.context)
-        let state = try Qwen4DeltaNetState(context: harness.context, shape: shape, label: "layer0")
+        let weights = try Qwen4DeltaNetWeights(archive: archive, layer: Self.layer, context: harness.context)
+        let state = try Qwen4DeltaNetState(context: harness.context, shape: shape, label: "layer\(Self.layer)")
         state.reset()
         let scratch = try Qwen4DeltaNetScratch(context: harness.context, shape: shape)
-        var reference = try Qwen4DeltaNetReference(archive: archive, layer: 0, shape: shape)
+        var reference = try Qwen4DeltaNetReference(archive: archive, layer: Self.layer, shape: shape)
         var generator = Qwen4SeededGenerator(state: 23)
 
         for token in 0..<2 {

@@ -61,6 +61,9 @@ public struct Qwen4TextConfiguration: Equatable, Sendable {
     public let pleLayerIds: [Int]
     public let eosTokenId: Int
     public let seed: Int
+    public let groupSize: Int
+    public let makeNgramVocabSizeDivisibleBy: Int
+    public let splitNgramParts: Int
 
     public var numHiddenLayers: Int { layerTypes.count }
     public var hyperHiddenSize: Int { hiddenSize * hcCount }
@@ -95,7 +98,7 @@ public struct Qwen4ModelConfiguration: Equatable, Sendable {
         } catch {
             throw Qwen4ConfigurationError.unreadable(String(describing: error))
         }
-        let configuration = Qwen4ModelConfiguration(text: raw.textConfig.resolved(), quantization: raw.quantization)
+        let configuration = Qwen4ModelConfiguration(text: raw.textConfig.resolved(groupSize: raw.quantization.groupSize), quantization: raw.quantization)
         try Qwen4SupportedShape.validate(configuration)
         return configuration
     }
@@ -167,8 +170,10 @@ private struct RawText: Decodable {
     let pleLayerIds: [Int]
     let eosTokenId: RawTokenID
     let seed: Int?
+    let makeNgramVocabSizeDivisibleBy: Int?
+    let splitNgramParts: Int?
 
-    func resolved() -> Qwen4TextConfiguration {
+    func resolved(groupSize: Int) -> Qwen4TextConfiguration {
         Qwen4TextConfiguration(
             modelType: modelType, vocabSize: vocabSize, hiddenSize: hiddenSize, layerTypes: layerTypes,
             numAttentionHeads: numAttentionHeads, numKeyValueHeads: numKeyValueHeads, headDim: headDim,
@@ -183,6 +188,7 @@ private struct RawText: Decodable {
             indexerCompressRatio: indexerCompressRatio, ngramSize: ngramSize, headsPerNgram: headsPerNgram,
             ngramVocabSizeBase: ngramVocabSizeBase, pleEmbedDim: pleEmbedDim,
             pleConvKernelSize: pleConvKernelSize, pleLayerIds: pleLayerIds,
-            eosTokenId: eosTokenId.first, seed: seed ?? Qwen4ModelConfiguration.defaultSeed)
+            eosTokenId: eosTokenId.first, seed: seed ?? Qwen4ModelConfiguration.defaultSeed, groupSize: groupSize,
+            makeNgramVocabSizeDivisibleBy: makeNgramVocabSizeDivisibleBy ?? 1, splitNgramParts: splitNgramParts ?? 0)
     }
 }

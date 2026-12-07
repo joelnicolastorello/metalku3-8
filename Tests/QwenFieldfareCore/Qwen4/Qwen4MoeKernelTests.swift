@@ -38,22 +38,29 @@ enum Qwen4MoeReference {
 }
 
 struct Qwen4MoeKernelTests {
-    static let hidden = 2048
-    static let intermediate = 512
-    static let routed = 8
+    static let hidden = 2560
+    static let intermediate = 640
+    static let routed = 10
+    static let experts = 512
+    static let groupSize = 32
+    static let gateGroupSize = 64
+    static let layout = Qwen4ExpertLayout(hidden: hidden, intermediate: intermediate, groupSize: groupSize)
 
     @Test func moeMatchesReferenceOnRandomCacheSlots() throws {
         let harness = try Qwen4GPUHarness()
         var generator = Qwen4SeededGenerator(state: 17)
         let slots = Self.routed + 1
         let arena = try harness.context.makeResidentBuffer(
-            length: slots * Qwen4ExpertAddresses.slotByteLength, label: "arena")
+            length: slots * Self.layout.slotByteLength, label: "arena")
         var hosts: [Qwen4ExpertHost] = []
         for slot in 0..<slots {
-            let gate = Qwen4QuantizedHost(rows: Self.intermediate, columns: Self.hidden, scale: 0.02, generator: &generator)
-            let up = Qwen4QuantizedHost(rows: Self.intermediate, columns: Self.hidden, scale: 0.02, generator: &generator)
-            let down = Qwen4QuantizedHost(rows: Self.hidden, columns: Self.intermediate, scale: 0.05, generator: &generator)
-            var cursor = arena.contents().advanced(by: slot * Qwen4ExpertAddresses.slotByteLength)
+            let gate = Qwen4QuantizedHost(
+                rows: Self.intermediate, columns: Self.hidden, scale: 0.02, groupSize: Self.groupSize, generator: &generator)
+            let up = Qwen4QuantizedHost(
+                rows: Self.intermediate, columns: Self.hidden, scale: 0.02, groupSize: Self.groupSize, generator: &generator)
+            let down = Qwen4QuantizedHost(
+                rows: Self.hidden, columns: Self.intermediate, scale: 0.05, groupSize: Self.groupSize, generator: &generator)
+            var cursor = arena.contents().advanced(by: slot * Self.layout.slotByteLength)
             for projection in [gate, up, down] {
                 for part in [projection.packed.withUnsafeBytes { Array($0) }, projection.scales.withUnsafeBytes { Array($0) },
                     projection.biases.withUnsafeBytes { Array($0) }]
@@ -65,21 +72,24 @@ struct Qwen4MoeKernelTests {
             hosts.append(
                 Qwen4ExpertHost(gate: gate, up: up, down: down, index: 0, intermediate: Self.intermediate, hidden: Self.hidden))
         }
-        let sharedGateHost = Qwen4QuantizedHost(rows: 1, columns: Self.hidden, scale: 0.02, generator: &generator)
+        let sharedGateHost = Qwen4QuantizedHost(
+            rows: 1, columns: Self.hidden, scale: 0.02, groupSize: Self.gateGroupSize, bits: 8, generator: &generator)
         let sharedGate = try Qwen4QuantizedMatrix(
             weight: Qwen4BufferSlice(harness.buffer(sharedGateHost.packed, "sharedGate.weight")),
             scales: Qwen4BufferSlice(harness.buffer(sharedGateHost.scales, "sharedGate.scales")),
             biases: Qwen4BufferSlice(harness.buffer(sharedGateHost.biases, "sharedGate.biases")),
-            rows: 1, columns: Self.hidden)
+            rows: 1, columns: Self.hidden, groupSize: Self.gateGroupSize, bits: 8)
 
         let table = try Qwen4ExpertTable(context: harness.context, routed: Self.routed, label: "experts")
         for position in 0..<Self.routed {
             table.setRouted(
                 position,
-                Qwen4ExpertAddresses(slotAddress: arena.gpuAddress + UInt64(position * Qwen4ExpertAddresses.slotByteLength)))
+                Qwen4ExpertAddresses(
+                    slotAddress: arena.gpuAddress + UInt64(position * Self.layout.slotByteLength), layout: Self.layout))
         }
         table.setShared(
-            Qwen4ExpertAddresses(slotAddress: arena.gpuAddress + UInt64(Self.routed * Qwen4ExpertAddresses.slotByteLength)),
+            Qwen4ExpertAddresses(
+                slotAddress: arena.gpuAddress + UInt64(Self.routed * Self.layout.slotByteLength), layout: Self.layout),
             gate: Qwen4QuantAddresses(sharedGate))
 
         let rawWeights = (0..<Self.routed).map { _ in Float.random(in: 0.1...1, using: &generator) }
@@ -101,13 +111,15 @@ struct Qwen4MoeKernelTests {
         let input = (0..<Self.hidden).map { _ in Float.random(in: -1...1, using: &generator) }
         let inputBuffer = try harness.buffer(input, "input")
 
-        let router = try Qwen4RouterKernels(context: harness.context, experts: 256, columns: Self.hidden, topK: Self.routed)
+        let router = try Qwen4RouterKernels(
+            context: harness.context, experts: Self.experts, columns: Self.hidden, topK: Self.routed,
+            groupSize: Self.gateGroupSize)
         let indices = try harness.empty(Self.routed, "indices")
         let routingWeights = try harness.empty(Self.routed, "weights")
         let routerBuffers = Qwen4RouterBuffers(
-            input: Qwen4BufferSlice(inputBuffer), logits: Qwen4BufferSlice(try harness.empty(256, "logits")),
+            input: Qwen4BufferSlice(inputBuffer), logits: Qwen4BufferSlice(try harness.empty(Self.experts, "logits")),
             indices: Qwen4BufferSlice(indices), weights: Qwen4BufferSlice(routingWeights))
-        let gate = try archive.slice(prefix + ".gate.weight", dtype: "BF16", context: harness.context)
+        let gate = try archive.quantized(prefix + ".gate", bits: 8, context: harness.context)
         try harness.run { router.encode(encoder: $0, gate: gate, buffers: routerBuffers) }
         let chosen = harness.read(indices, count: Self.routed, as: UInt32.self).map(Int.init)
         let weights = harness.read(routingWeights, count: Self.routed)
@@ -117,12 +129,12 @@ struct Qwen4MoeKernelTests {
         let shared = try ["gate_proj", "up_proj", "down_proj"].map {
             try archive.quantized(prefix + ".shared_expert." + $0, context: harness.context)
         }
-        let sharedGate = try archive.quantized(prefix + ".shared_expert_gate", context: harness.context)
+        let sharedGate = try archive.quantized(prefix + ".shared_expert_gate", bits: 8, context: harness.context)
         let table = try Qwen4ExpertTable(context: harness.context, routed: Self.routed, label: "experts")
         for (position, expert) in chosen.enumerated() {
             table.setRouted(
                 position,
-                Qwen4ExpertAddresses(stacked: matrices[0], up: matrices[1], down: matrices[2], expert: expert, experts: 256))
+                Qwen4ExpertAddresses(stacked: matrices[0], up: matrices[1], down: matrices[2], expert: expert, experts: Self.experts))
         }
         table.setShared(
             Qwen4ExpertAddresses(gate: Qwen4QuantAddresses(shared[0]), up: Qwen4QuantAddresses(shared[1]), down: Qwen4QuantAddresses(shared[2])),
@@ -141,7 +153,7 @@ struct Qwen4MoeKernelTests {
             hidden: Self.hidden)
         let expected = Qwen4MoeReference.output(
             input: input, routed: routedHosts, weights: weights, shared: sharedHost,
-            sharedGate: try Qwen4QuantizedHost(archive: archive, prefix: prefix + ".shared_expert_gate"))
+            sharedGate: try Qwen4QuantizedHost(archive: archive, prefix: prefix + ".shared_expert_gate", bits: 8))
         #expect(qwen4MaxRelativeError(output, expected) < 1e-3)
     }
 
@@ -149,7 +161,8 @@ struct Qwen4MoeKernelTests {
         harness: Qwen4GPUHarness, table: Qwen4ExpertTable, input: [Float], weights: Qwen4BufferSlice
     ) throws -> [Float] {
         let kernels = try Qwen4MoeKernels(
-            context: harness.context, hidden: Self.hidden, intermediate: Self.intermediate, routed: Self.routed)
+            context: harness.context, hidden: Self.hidden, intermediate: Self.intermediate, routed: Self.routed,
+            groupSize: Self.groupSize, gateGroupSize: Self.gateGroupSize)
         let output = try harness.empty(Self.hidden, "output")
         let buffers = Qwen4MoeBuffers(
             input: Qwen4BufferSlice(try harness.buffer(input, "moe.input")),
