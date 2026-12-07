@@ -61,5 +61,9 @@ Sigue rigiendo:
   de GPU (`Qwen4ExpertTable`) que escribe la CPU, así el mismo núcleo lee de ranuras del caché o
   directo del checkpoint. Probado contra la CPU con ranuras al azar y con los expertos reales
   de la capa 0.
-- Próximo: DeltaNet con compuerta `sigmoid`, atención con indexador inactivo hasta 2.048,
-  PLE, embedding, mezclador final con `lm_head` y el runner asíncrono.
+- 2026-12-07: DeltaNet en `Metal/Qwen4/qwen4_deltanet.metal` (paso de convolución con estado de
+  3 y recurrencia fusionada con normalización y compuerta `sigmoid`) y `Qwen4GemvKernel` para las
+  proyecciones de 4 bits. Coincide con la CPU en dos tokens seguidos con los pesos reales de la
+  capa 0, incluidos ambos estados. La batería completa pasa (54 y 17).
+- Próximo: atención con compuerta de salida y RoPE parcial (el indexador no actúa hasta 2.048
+  tokens), PLE de la capa 1, embedding, mezclador final con `lm_head` y el runner asíncrono.
